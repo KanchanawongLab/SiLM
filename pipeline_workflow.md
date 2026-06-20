@@ -223,3 +223,4 @@ silm_results/
 - Higher threshold → fewer false positives, may miss dim spots
 - Larger box size → better for larger PSFs
 - ROI size should be ~2× the PSF FWHM
+
