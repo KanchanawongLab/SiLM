@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data files (large)
+*.dat
+*.tif
+*.tiff
+*.npy
+*.npz
+
+# DLLs / Shared libraries (built output, not tracked)
+*.dll
+*.so
+*.exp
+*.lib
+
+# CUDA build artifacts
+build/
+GPU_fit/build/
+
+# Output directories
+detection_results/
+silm_results/
+*_aligned/
+
+# Matplotlib
+*.png
+
+# Logs
+*.log
