@@ -13,6 +13,7 @@ This toolkit implements a complete workflow for SiLM-based 3D super-resolution i
 3. **SiLM Pipeline** — Gaussian MLE fitting, per-FOV photon estimation, and SiLM z-axis localization via LSE
 4. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
 5. **Public SiLM** - A graphical user interface (GUI) designed for: Calculating theoretical intensity curves. Computing the Cramér–Rao Lower Bound (CRLB) for localization precision in SiLM.
+6. **Raw** - dataRaw data for testing and analysis can be found at: https://zenodo.org/records/15487082.
 ## Features
 
 - **Flexible FOV support**: Automatically handles 3 or 4 FOV configurations
