@@ -2,6 +2,7 @@
 REM  compile.bat — Build CUDA DLLs for SiLM Toolkit
 REM  Double-click to run. Window stays open.
 
+
 if not defined _INNER (
     set _INNER=1
     cmd /k call "%~f0" %*
