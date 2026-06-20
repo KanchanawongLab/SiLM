@@ -224,3 +224,4 @@ Given known PSF shape `(x, y, σx, σy)`, each thread fits only `N` (photon coun
 ### `silm_lse_zrange.cu` — SiLM z-Fitting
 
 Fits the SiLM interference model `I(θ) = A·[1 + |r|² + 2|r|·cos(φz + arg(r))]` per molecule. Uses N_DENSE_STARTS (default: 100) uniformly-spaced start points in `[zmin, zmax]` to avoid local minima. Each start runs independent LM optimization. The global best result is kept. 2×2 CRLB computed identically to the N/bg fitter.
+
