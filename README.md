@@ -245,3 +245,4 @@ If you use this toolkit in your research, please cite:
 - SiLM methodology based on Fresnel optics for TE-polarized standing wave interference
 - Spot detection algorithm inspired by the [Picasso](https://github.com/jungmannlab/picasso) framework
 - RCC drift correction based on redundant cross-correlation methods
+
