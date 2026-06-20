@@ -156,3 +156,4 @@ The primary application window supporting:
 - Merged and aligned visualization panels
 - Cross-section analysis tools
 - Comprehensive save functionality
+
