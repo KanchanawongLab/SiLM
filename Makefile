@@ -68,3 +68,4 @@ arr = (ctypes.c_uint * 1)(41); \
 lib.addone(arr, 0); \
 print(f'addone test: 41 + 1 = {arr[0]}  {\"PASS\" if arr[0]==42 else \"FAIL\"}'); \
 " 2>/dev/null || echo "Test requires Python3 + CUDA GPU"
+
