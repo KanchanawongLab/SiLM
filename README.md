@@ -92,7 +92,7 @@ pip install -r requirements.txt
 ### Building the CUDA Libraries
 
 The pipeline requires three CUDA-accelerated shared libraries. Source code and build scripts are in the `GPU_fit/` subdirectory.
-
+The software has been successfully compiled and tested on **Windows** and is **strongly recommended** for use on this platform
 | Library | Source | Function |
 |---------|--------|----------|
 | `silm_gauss_fit` | `GPU_fit/silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) |
