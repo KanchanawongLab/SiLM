@@ -86,6 +86,8 @@ PyQt5-based interactive viewer for multi-dataset SiLM results.
 ### Python Dependencies
 
 ```bash
+conda create -n silm python=3.10
+conda activate silm
 pip install -r requirements.txt
 ```
 
