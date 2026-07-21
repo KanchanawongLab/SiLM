@@ -1,8 +1,8 @@
 # Building the CUDA DLLs
 
-This guide covers how to compile the three CUDA shared libraries required by the SiLM pipeline.
+This guide covers how to compile the four CUDA shared libraries required by the SiLM toolkit.
 
-> **Note:** All CUDA source files and build scripts are in the `GPU_fit/` subdirectory. Run all build commands from within `GPU_fit/`. After building, the Python pipeline (`silm_pipeline.py` in the parent directory) will automatically find the DLLs here.
+> **Note:** All CUDA source files and build scripts are in the `GPU_fit/` subdirectory. Run all build commands from within `GPU_fit/`. After building, the Python scripts in the parent directory (`silm_pipeline.py` and `multi_fov_align.py`) will automatically find the DLLs here.
 
 ## Overview
 
@@ -11,6 +11,7 @@ This guide covers how to compile the three CUDA shared libraries required by the
 | `silm_gauss_fit.dll` | `silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) | `gaussfit_mle_sigmaxy` |
 | `gaussfit_Nbg.dll` | `gaussfit_Nbg.cu` | Fixed-position N/bg Poisson MLE fitting | `fit_Nbg_cuda` |
 | `silm_lse_zrange.dll` | `silm_lse_zrange.cu` | SiLM z-axis lse with multi-start LM | `pysilmfitz`, `addone` |
+| `gmm_align.dll` | `gmm_align.cu` | GMM point-cloud multi-FOV registration | `gmm_align_cuda` |
 
 ## Prerequisites
 
@@ -116,6 +117,7 @@ If you prefer to run `nvcc` directly:
 nvcc -O3 --shared --compiler-options /MD -gencode arch=compute_86,code=sm_86 -o silm_gauss_fit.dll silm_gauss_fit.cu
 nvcc -O3 --shared --compiler-options /MD -gencode arch=compute_86,code=sm_86 -o gaussfit_Nbg.dll gaussfit_Nbg.cu
 nvcc -O3 --shared --compiler-options /MD -gencode arch=compute_86,code=sm_86 -o silm_lse_zrange.dll silm_lse_zrange.cu
+nvcc -O3 --shared --compiler-options /MD -gencode arch=compute_86,code=sm_86 -o gmm_align.dll gmm_align.cu
 ```
 
 **Linux:**
@@ -123,6 +125,7 @@ nvcc -O3 --shared --compiler-options /MD -gencode arch=compute_86,code=sm_86 -o 
 nvcc -O3 --shared --compiler-options '-fPIC' -gencode arch=compute_86,code=sm_86 -o silm_gauss_fit.so silm_gauss_fit.cu
 nvcc -O3 --shared --compiler-options '-fPIC' -gencode arch=compute_86,code=sm_86 -o gaussfit_Nbg.so gaussfit_Nbg.cu
 nvcc -O3 --shared --compiler-options '-fPIC' -gencode arch=compute_86,code=sm_86 -o silm_lse_zrange.so silm_lse_zrange.cu
+nvcc -O3 --shared --compiler-options '-fPIC' -gencode arch=compute_86,code=sm_86 -o gmm_align.so gmm_align.cu
 ```
 
 Replace `sm_86` with your GPU's compute capability.
@@ -225,3 +228,6 @@ Given known PSF shape `(x, y, σx, σy)`, each thread fits only `N` (photon coun
 
 Fits the SiLM interference model `I(θ) = A·[1 + |r|² + 2|r|·cos(φz + arg(r))]` per molecule. Uses N_DENSE_STARTS (default: 100) uniformly-spaced start points in `[zmin, zmax]` to avoid local minima. Each start runs independent LM optimization. The global best result is kept. 2×2 CRLB computed identically to the N/bg fitter.
 
+### `gmm_align.cu` — GMM Point-Cloud Registration
+
+Registers per-FOV single-molecule point clouds onto a reference FOV by maximizing a Gaussian-Mixture-Model overlap objective. Point clouds are split into fixed-size frame groups (e.g. 200 frames per group); one CUDA block processes one group, running gradient-based optimization with annealing over the 5 alignment parameters `(dx, dy, x_scale, y_scale, angle)`. Used by `multi_fov_align.py`; a `scipy.optimize` CPU fallback (`gmm_align_cpu`) is available when the DLL is missing.
