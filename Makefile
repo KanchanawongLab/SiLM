@@ -24,13 +24,13 @@ else
     EXT := .so
 endif
 
-TARGETS := silm_gauss_fit$(EXT) gaussfit_Nbg$(EXT) silm_lse_zrange$(EXT)
+TARGETS := silm_gauss_fit$(EXT) gaussfit_Nbg$(EXT) silm_lse_zrange$(EXT) gmm_align$(EXT)
 
 .PHONY: all clean test info
 
 all: info $(TARGETS)
 	@echo ""
-	@echo "=== All 3 libraries built successfully ==="
+	@echo "=== All 4 libraries built successfully ==="
 	@ls -lh *$(EXT) 2>/dev/null
 	@echo ""
 
@@ -41,17 +41,22 @@ info:
 	@echo ""
 
 silm_gauss_fit$(EXT): silm_gauss_fit.cu
-	@echo "[1/3] Building $@ ..."
+	@echo "[1/4] Building $@ ..."
 	$(NVCC) $(NVCC_FLAGS) $(GENCODE) -o $@ $<
 	@echo "  [OK] $@"
 
 gaussfit_Nbg$(EXT): gaussfit_Nbg.cu
-	@echo "[2/3] Building $@ ..."
+	@echo "[2/4] Building $@ ..."
 	$(NVCC) $(NVCC_FLAGS) $(GENCODE) -o $@ $<
 	@echo "  [OK] $@"
 
 silm_lse_zrange$(EXT): silm_lse_zrange.cu
-	@echo "[3/3] Building $@ ..."
+	@echo "[3/4] Building $@ ..."
+	$(NVCC) $(NVCC_FLAGS) $(GENCODE) -o $@ $<
+	@echo "  [OK] $@"
+
+gmm_align$(EXT): gmm_align.cu
+	@echo "[4/4] Building $@ ..."
 	$(NVCC) $(NVCC_FLAGS) $(GENCODE) -o $@ $<
 	@echo "  [OK] $@"
 
@@ -68,4 +73,3 @@ arr = (ctypes.c_uint * 1)(41); \
 lib.addone(arr, 0); \
 print(f'addone test: 41 + 1 = {arr[0]}  {\"PASS\" if arr[0]==42 else \"FAIL\"}'); \
 " 2>/dev/null || echo "Test requires Python3 + CUDA GPU"
-
