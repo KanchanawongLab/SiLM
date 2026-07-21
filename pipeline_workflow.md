@@ -11,7 +11,7 @@ This document describes the complete SiLM data processing workflow from raw imag
 ### Software
 - Python 3.8 or later
 - CUDA Toolkit 11.0+ installed and in PATH
-- Three CUDA DLLs (see [DLL Setup](#dll-setup))
+- Four CUDA DLLs (see [DLL Setup](#dll-setup))
 
 ### DLL Setup
 
@@ -22,14 +22,17 @@ All CUDA source files and build scripts are in the `GPU_fit/` subdirectory. Buil
 | `silm_gauss_fit.dll` | `GPU_fit/` | 2D Gaussian MLE fitting | `gaussfit_mle_sigmaxy(data, fit, err, n, sz, sigma, iters)` |
 | `gaussfit_Nbg.dll` | `GPU_fit/` | Fixed-position N/bg fitting | `fit_Nbg_cuda(patches, x, y, sx, sy, n, H, W, iters, N, bg, ...)` |
 | `silm_lse_zrange.dll` | `GPU_fit/` | SiLM z-axis lse fitting | `pysilmfitz(data, absr, angr, zf, n, M, iters, res, err, mode, zrange, interval)` |
+| `gmm_align.dll` | `GPU_fit/` | GMM point-cloud multi-FOV registration | `gmm_align_cuda(ref_xy_sxsy, ref_off, mov_xy, mov_off, params_out, obj_out, n_groups, ...)` |
 
-All DLLs include an `addone` function for GPU connectivity testing. The Python pipeline automatically searches `GPU_fit/` for these DLLs.
+All DLLs include an `addone` function for GPU connectivity testing. The Python scripts automatically load the required DLLs from `GPU_fit/`: `multi_fov_align.py` uses `silm_gauss_fit.dll` + `gmm_align.dll`; `silm_pipeline.py` uses `silm_gauss_fit.dll` + `gaussfit_Nbg.dll` + `silm_lse_zrange.dll`.
 
 ---
 
 ## Step 1: Multi-FOV Alignment
 
 **Script:** `multi_fov_align.py`
+
+**Required DLLs:** `silm_gauss_fit.dll`, `gmm_align.dll` (auto-loaded from `GPU_fit/`). If `gmm_align.dll` is missing, a slower `scipy` CPU fallback is used; `silm_gauss_fit.dll` is mandatory.
 
 ### Input
 - Raw binary `.dat` file: uint16, dimensions = frames × height × width (row-major)
@@ -38,32 +41,31 @@ All DLLs include an `addone` function for GPU connectivity testing. The Python p
 
 1. **Parameter Dialog** — Configure:
    - Image dimensions (channels, width, height)
-   - Crop size, alignment interval, outlier threshold
-   - Transform mode (spline_warp / fourier_affine / fourier_shift)
+   - Crop size, group size (frames per alignment group), outlier threshold
    - Rotation and scale toggles
 
 2. **File Selection** — Choose input `.dat` and output directory
 
 3. **Interactive FOV Selection** — OpenCV window with:
-   - Draggable circles for FOV center positioning
+   - Draggable circles for FOV center positioning (coarse alignment + crop)
    - Contrast controls (Low%, High%, Gamma, CLAHE)
    - Keyboard: U/D = adjust radius, Q = confirm
 
-4. **Alignment Computation** — For each sampling interval:
-   - Crop FOV regions from mean frame
-   - Phase correlation → initial translation estimate
-   - Sub-pixel spot detection and matching via kd-tree
-   - RANSAC-based affine estimation
-   - ECC refinement (motion model depends on toggles)
+4. **Per-FOV Spot Detection** — One FOV at a time, with background-region
+   subtraction and live slider tuning (can step back to re-detect a FOV)
 
-5. **Outlier Correction** — MAD-based detection with neighbor interpolation
+5. **Gaussian MLE Fitting** — Crop detected spots and call `silm_gauss_fit.dll`
+   to obtain `(x, y, σx, σy)` per spot → per-FOV 2D point clouds
 
-6. **Output Generation**:
-   - Batch-aligned TIFF stacks
-   - Spline-interpolated per-frame aligned stacks
-   - Combined pixel-sum overlay
-   - Parameter CSV and spline curve plots
-   - Verification plots (random frame comparison + NCC)
+6. **GMM Registration** — Split each FOV into fixed-size frame groups
+   (e.g. 200 frames/group). For every group, register FOV1/FOV3[/FOV4] onto the
+   reference FOV2 by maximizing the GMM objective on the GPU via `gmm_align.dll`
+   (one CUDA block per group), yielding per-group `(dx, dy, x_scale, y_scale, angle)`
+
+7. **Outlier Correction** — MAD-based detection with neighbor interpolation
+
+8. **Spline Warp + Output** — Cubic-spline interpolate group parameters to every
+   frame, warp FOV1/FOV3[/FOV4] with quintic B-spline interpolation, and write outputs
 
 ### Output Files
 ```
@@ -75,8 +77,9 @@ output_dir/
 ├── FOV2_spline_align.tif
 ├── FOV3_spline_align.tif
 ├── combined_sum.tif
-├── align_params.csv
-├── residual_params.csv
+├── align_params.csv        # per-frame parameters
+├── group_params.csv        # per-group parameters (traceability)
+├── point_clouds.npz        # per-FOV localizations (traceability)
 ├── spline_params.png
 ├── verify_FOV*_frame_*.png
 └── overlay_*.png
@@ -223,4 +226,3 @@ silm_results/
 - Higher threshold → fewer false positives, may miss dim spots
 - Larger box size → better for larger PSFs
 - ROI size should be ~2× the PSF FWHM
-
