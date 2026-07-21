@@ -2,64 +2,55 @@
 
 ## multi_fov_align.py
 
-### Transform Functions
+GMM point-cloud multi-FOV alignment. Requires two CUDA DLLs (`silm_gauss_fit.dll`,
+`gmm_align.dll`), auto-loaded from `GPU_fit/`.
 
-#### `fourier_shift_2d(image, tx, ty)`
-Fourier-domain sub-pixel shift with zero-padding to eliminate periodic boundary artifacts.
+### DLL Wrapper Classes
+
+#### `GaussFitDLL(dll_path)`
+Wraps `silm_gauss_fit.dll` (`gaussfit_mle_sigmaxy`) for 2D Gaussian MLE fitting.
+
+**Methods:**
+- `fit(rois, psf_sigma=1.3, iterations=200)` → dict with keys: `x`, `y`, `N`, `bg`, `sigma_x`, `sigma_y`, `logL`
+  - `rois` — `(n, sz, sz)` float32 array (single `(sz, sz)` patch also accepted)
+
+#### `GMMAlignDLL(dll_path)`
+Wraps `gmm_align.dll` (`gmm_align_cuda`) for batched per-group GMM registration on the GPU.
+
+**Methods:**
+- `align(ref_groups, mov_groups, n_iters=400, enable_angle=True, enable_scale=True, ...)` → `(G, 5)` float32 array
+  - `ref_groups[g]` = `(x, y, sx, sy)` reference cloud for group `g`
+  - `mov_groups[g]` = `(x, y)` moving cloud for group `g`
+  - Returns per-group parameters `[dx, dy, x_scale, y_scale, angle]`
+  - Bounds: `scale_lo/hi`, `trans_lo/hi`, `angle_lo/hi` (radians)
+
+### Functions
+
+#### `gmm_align_cpu(ref_groups, mov_groups, enable_angle=True, enable_scale=True, ...)`
+CPU fallback for `GMMAlignDLL.align` using `scipy.optimize.minimize` (bounded L-BFGS-B with analytic gradient). Groups are solved sequentially and warm-started from the previous group.
+
+**Returns:** `(G, 5)` float32 array of per-group `[dx, dy, x_scale, y_scale, angle]`
+
+#### `warp_fov_doc(image, params, order=5, convention='exact')`
+Warp a FOV image using the inverse affine mapping from the alignment model.
 
 **Parameters:**
 - `image` — 2D numpy array (uint16)
-- `tx, ty` — Translation in pixels (float)
+- `params` — dict with keys: `dx`, `dy`, `x_scale`, `y_scale`, `angle`
+- `order` — spline order (default: 5)
+- `convention` — `'exact'` (inverse of the forward model) or `'doc'`
 
-**Returns:** Shifted image (uint16)
-
-#### `fourier_rotate_2d(img, angle)`
-Triple-shear Fourier rotation about image center.
-
-**Parameters:**
-- `img` — 2D numpy array
-- `angle` — Rotation angle in radians
-
-**Returns:** Rotated image (float64)
-
-#### `spline_warp_2d(image, params, output_shape=None, order=5)`
-2D B-spline interpolation affine transform.
-
-**Parameters:**
-- `image` — Input image (uint16)
-- `params` — Dict with keys: `tx`, `ty`, `angle`, `scale`
-- `output_shape` — Output dimensions (default: same as input)
-- `order` — Spline order (default: 5)
-
-**Returns:** Transformed image (uint16)
-
-#### `apply_transform_by_mode(image, params, mode, output_shape=None)`
-Unified interface for all transform modes.
-
-**Parameters:**
-- `mode` — One of: `'spline_warp'`, `'fourier_affine'`, `'fourier_shift'`
-
-**Returns:** `(transformed_image, residual_params)`
-
-#### `transform_coordinates(x, y, params)`
-Transform localization coordinates from moving to reference coordinate system.
+**Returns:** Warped image (uint16)
 
 ### Classes
 
-#### `RobustAlignmentEngine`
-Core alignment engine with phase correlation, spot matching, and ECC refinement.
+#### `ParameterDialog`
+Tkinter dialog collecting image dimensions, crop/group sizes, outlier threshold, and rotation/scale toggles.
 
-**Constructor:** `RobustAlignmentEngine(spot_threshold_pct=50, enable_angle=True, enable_scale=True)`
+#### `GMMAlignPipeline`
+Main pipeline orchestrating the complete GMM alignment workflow (FOV selection → spot detection → Gaussian fit → GMM registration → spline warp → output).
 
-**Methods:**
-- `align(ref, mov, verbose=True)` → `(matrix, params_dict, method_string)`
-- `decompose_matrix(M)` → `{'tx', 'ty', 'angle', 'scale'}`
-- `compose_matrix(params)` → 2×3 affine matrix
-
-#### `AlignmentPipeline`
-Main pipeline orchestrating the complete alignment workflow.
-
-**Constructor:** `AlignmentPipeline(params_dict)`
+**Constructor:** `GMMAlignPipeline(params_dict)`
 
 **Methods:**
 - `run()` — Execute the full pipeline
@@ -156,4 +147,3 @@ The primary application window supporting:
 - Merged and aligned visualization panels
 - Cross-section analysis tools
 - Comprehensive save functionality
-
