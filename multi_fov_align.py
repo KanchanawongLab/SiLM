@@ -1,1285 +1,1155 @@
 """
-Multi-FOV Alignment v4 — High-Fidelity Interpolation (Flexible 3/4 FOV)
-Multi-FOV Alignment Pipeline — High-Fidelity Interpolation (Flexible 3/4 FOV)
+multi_fov_align.py — Point-Cloud (GMM) Multi-FOV Alignment (3/4 FOV)
+========================================================================
 
-★ Supports 3 or 4 FOV alignment, FOV2 as reference
-★ New: post-alignment overlay (pixel sum) combined FOV output
-★ New: toggleable rotation (angle) and scaling (scale) computation
+Fine alignment of 3 or 4 FOVs following the method in alignment.docx:
 
-★ Three high-quality transform modes (solving warpAffine blurring):
-  1. spline_warp    — 2D quintic B-spline interpolation, full affine, peak retention ≈97% (recommended)
-  2. fourier_affine — Fourier triple-shear rotation + frequency-domain shift, theoretically optimal
-  3. fourier_shift  — Fourier sub-pixel shift only, rotation/scale stored as residual (pure translation)
+  Coarse alignment  : manual circular-frame FOV centre selection + crop
+                      (identical to multi_fov_align.py).
+  Fine alignment    : between two-dimensional point clouds.
 
-Dependencies: numpy opencv-python tifffile scipy matplotlib
+Workflow
+--------
+  1.  Parameter dialog + select .dat file + output directory.
+  2.  Interactive FOV centre selection  (reuses InteractiveFOVSelector).
+  3.  Per-FOV spot detection — ONE FOV AT A TIME, with a background-region
+      subtraction (draw a region; per-frame region mean is subtracted) and
+      live slider tuning.  You can go BACK to the previous FOV to re-detect.
+  4.  Crop the detected spots and call the CUDA MLE Gaussian fit DLL
+      (silm_gauss_fit.dll) to obtain the (x, y, sigma_x, sigma_y) of every
+      spot in every FOV  ->  per-FOV 2-D point clouds.
+  5.  Split every FOV into 200-frame (configurable) point-cloud groups
+      (e.g. 30000 frames / 200 = 150 groups per FOV).
+  6.  For every group, register FOV1/FOV3[/FOV4] onto the reference FOV2 by
+      MAXIMISING the Gaussian-Mixture-Model objective (Pmax) — done on the
+      GPU by gmm_align.dll (one CUDA block per group).  This yields the
+      per-200-frame alignment parameters (dx, dy, x_scale, y_scale, angle).
+      A scipy.optimize.minimize CPU fallback is provided when the DLL is
+      unavailable.
+  7.  Cubic-spline interpolate the group parameters to every frame, then warp
+      FOV1/FOV3[/FOV4] with Spline interpolation using the inverse mapping
+      from alignment.docx.
+
+Outputs 
+---------------------------------------------------
+  FOV*_spline_align.tif   aligned per-frame stacks
+  FOV*_batch_aligned.tif  (optional) per-group constant-parameter stacks
+  combined_sum.tif        pixel-sum overlay of the aligned FOVs
+  align_params.csv        per-frame parameters
+  spline_params.png       parameter curves
+  verify_*/overlay_*      verification plots
+  point_clouds.npz        (traceability) per-FOV localisations
+  group_params.csv        (traceability) per-group parameters
+
+Dependencies: numpy scipy opencv-python tifffile matplotlib  (+ CUDA DLLs)
+Author: LI Hangfeng
 """
-# Author: LI Hangfeng
 
-
-
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-import numpy as np
-import cv2
-from scipy.interpolate import CubicSpline
-from scipy.ndimage import (gaussian_filter, maximum_filter, label,
-                           center_of_mass, map_coordinates, zoom as ndizoom)
-from scipy.spatial import cKDTree
-import tifffile
 import os
-import random
-import matplotlib
-import matplotlib.pyplot as plt
+import sys
+import ctypes
+from ctypes import POINTER, c_float, c_int
 import traceback
 
+import numpy as np
+import cv2
+import tifffile
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Slider, Button, RectangleSelector
+from matplotlib.patches import Rectangle
+from scipy.interpolate import CubicSpline
+from scipy.ndimage import map_coordinates
+from scipy.optimize import minimize
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+# --- make sibling project modules importable ---------------------------------
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from multi_fov_align_lib import (InteractiveFOVSelector, compute_crop_regions)
+from silm_spot_detection import (detect_spots_single_frame, convert_to_photons,
+                                 crop_rois, _normalize_region)
 
 
+# =============================================================================
+# Screen scale helper
+# =============================================================================
 def _screen_scale():
-    """Get scale factor based on screen size (reference: 1920x1080)."""
     try:
-        _r = tk.Tk(); _r.withdraw()
-        sw = _r.winfo_screenwidth(); sh = _r.winfo_screenheight()
-        _r.destroy()
+        r = tk.Tk(); r.withdraw()
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        r.destroy()
         return min(sw / 1920, sh / 1080, 1.0)
     except Exception:
         return 1.0
 
 _SSCALE = _screen_scale()
 
-
-# =============================================================================
-# Transform Modes
-# =============================================================================
-TRANSFORM_MODES = {
-    'spline_warp':    '2D Quintic B-spline (full affine, recommended)',
-    'fourier_affine': 'Fourier triple-shear rotation + shift (theoretically optimal)',
-    'fourier_shift':  'Fourier sub-pixel shift (translation only, rotation/scale as residual)',
-}
+REF_IDX = 1  # FOV2 is the reference (0-based)
 
 
 # =============================================================================
-# High-Fidelity Transform Functions
+# DLL wrappers
 # =============================================================================
+_FP = POINTER(c_float)
+_IP = POINTER(c_int)
 
-# ---------- Fourier shift ----------
-def fourier_shift_2d(image, tx, ty):
-    """Fourier sub-pixel shift (mathematically lossless, zero-padding to eliminate periodic boundary artifacts)."""
+
+def _fp(a):
+    return np.ascontiguousarray(a, np.float32).ctypes.data_as(_FP)
+
+
+def _ip(a):
+    return np.ascontiguousarray(a, np.int32).ctypes.data_as(_IP)
+
+
+def _setup_cuda_paths(dll_path):
+    """Add likely CUDA runtime directories so the DLL can find cudart."""
+    import glob
+    dirs = {os.path.dirname(os.path.abspath(dll_path))}
+    for k in ("CUDA_PATH", "CUDA_HOME"):
+        root = os.environ.get(k, "")
+        if root and os.path.isdir(os.path.join(root, "bin")):
+            dirs.add(os.path.join(root, "bin"))
+    if sys.platform == "win32":
+        base = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+        if os.path.isdir(base):
+            for ver in sorted(os.listdir(base), reverse=True):
+                b = os.path.join(base, ver, "bin")
+                if os.path.isdir(b):
+                    dirs.add(b); break
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        if p and glob.glob(os.path.join(p, "cudart64_*.dll")):
+            dirs.add(p)
+    for d in dirs:
+        if d and os.path.isdir(d):
+            try:
+                if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(d)
+                else:
+                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            except OSError:
+                pass
+
+
+def _find_dll(name):
+    """Search ./GPU_fit first, then script dir and cwd, for a DLL/so."""
+    exts = [name, name.replace('.dll', '.so')]
+    cands = []
+    # GPU_fit (next to this script) is the preferred location for all DLLs.
+    for base in (os.path.join(_HERE, "GPU_fit"), _HERE, os.getcwd()):
+        for e in exts:
+            cands.append(os.path.join(base, e))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+class GaussFitDLL:
+    """Wraps silm_gauss_fit.dll : gaussfit_mle_sigmaxy."""
+
+    def __init__(self, dll_path):
+        _setup_cuda_paths(dll_path)
+        self.lib = ctypes.CDLL(os.path.abspath(dll_path))
+        self.lib.gaussfit_mle_sigmaxy.restype = c_int
+        self.lib.gaussfit_mle_sigmaxy.argtypes = [
+            _FP, _FP, _FP, c_int, c_int, c_float, c_int]
+
+    def fit(self, rois, psf_sigma=1.3, iterations=200):
+        rois = np.ascontiguousarray(rois, np.float32)
+        if rois.ndim == 2:
+            rois = rois[None]
+        n, sz, _ = rois.shape
+        fit_out = np.zeros((n, 6), np.float32)
+        err_out = np.zeros((n, 7), np.float32)
+        ret = self.lib.gaussfit_mle_sigmaxy(
+            _fp(rois), _fp(fit_out), _fp(err_out),
+            c_int(n), c_int(sz), c_float(psf_sigma), c_int(iterations))
+        if ret != 0:
+            raise RuntimeError(f"gaussfit_mle_sigmaxy CUDA error code {ret}")
+        return {"x": fit_out[:, 0], "y": fit_out[:, 1],
+                "N": fit_out[:, 2], "bg": fit_out[:, 3],
+                "sigma_x": fit_out[:, 4], "sigma_y": fit_out[:, 5],
+                "logL": err_out[:, 0]}
+
+
+class GMMAlignDLL:
+    """Wraps gmm_align.dll : gmm_align_cuda (batched per-group registration)."""
+
+    def __init__(self, dll_path):
+        _setup_cuda_paths(dll_path)
+        self.lib = ctypes.CDLL(os.path.abspath(dll_path))
+        self.lib.gmm_align_cuda.restype = c_int
+        self.lib.gmm_align_cuda.argtypes = [
+            _FP, _FP, _FP, _FP, _IP,       # ref x,y,sx,sy, ref_off
+            _FP, _FP, _IP,                 # mov x,y, mov_off
+            _FP, _FP,                      # params_out, obj_out
+            c_int, c_int, c_int,           # n_groups, n_ref_total, n_mov_total
+            c_int, c_int, c_int,           # n_iters, enable_angle, enable_scale
+            c_float, c_float, c_float, c_float,  # anneal0, lr_t, lr_s, lr_a
+            c_float, c_float,              # scale_lo, scale_hi
+            c_float, c_float,              # trans_lo, trans_hi
+            c_float, c_float]              # angle_lo, angle_hi (rad)
+
+    def align(self, ref_groups, mov_groups, n_iters=400, enable_angle=True,
+              enable_scale=True, anneal0=8.0,
+              lr_trans=0.5, lr_scale=0.01, lr_angle=0.01,
+              scale_lo=0.99, scale_hi=1.01, trans_lo=-4.0, trans_hi=4.0,
+              angle_lo=-0.001745, angle_hi=0.001745):
+        """ref_groups[g] = (x,y,sx,sy) ; mov_groups[g] = (x,y). Returns [G,5]."""
+        G = len(ref_groups)
+        rx, ry, rsx, rsy, roff = [], [], [], [], [0]
+        mx, my, moff = [], [], [0]
+        for g in range(G):
+            r = ref_groups[g]; m = mov_groups[g]
+            rx.append(r[0]); ry.append(r[1]); rsx.append(r[2]); rsy.append(r[3])
+            mx.append(m[0]); my.append(m[1])
+            roff.append(roff[-1] + len(r[0]))
+            moff.append(moff[-1] + len(m[0]))
+        rx = np.concatenate(rx) if rx else np.zeros(0, np.float32)
+        ry = np.concatenate(ry) if ry else np.zeros(0, np.float32)
+        rsx = np.concatenate(rsx) if rsx else np.zeros(0, np.float32)
+        rsy = np.concatenate(rsy) if rsy else np.zeros(0, np.float32)
+        mx = np.concatenate(mx) if mx else np.zeros(0, np.float32)
+        my = np.concatenate(my) if my else np.zeros(0, np.float32)
+        roff = np.asarray(roff, np.int32); moff = np.asarray(moff, np.int32)
+
+        params = np.zeros((G, 5), np.float32)
+        obj = np.zeros(G, np.float32)
+        ret = self.lib.gmm_align_cuda(
+            _fp(rx), _fp(ry), _fp(rsx), _fp(rsy), _ip(roff),
+            _fp(mx), _fp(my), _ip(moff),
+            _fp(params), _fp(obj),
+            c_int(G), c_int(len(rx)), c_int(len(mx)),
+            c_int(n_iters), c_int(int(enable_angle)), c_int(int(enable_scale)),
+            c_float(anneal0), c_float(lr_trans), c_float(lr_scale), c_float(lr_angle),
+            c_float(scale_lo), c_float(scale_hi),
+            c_float(trans_lo), c_float(trans_hi),
+            c_float(angle_lo), c_float(angle_hi))
+        if ret != 0:
+            raise RuntimeError(f"gmm_align_cuda CUDA error code {ret}")
+        return params, obj
+
+
+# =============================================================================
+# GMM objective (forward transform per alignment.docx) — for CPU fallback & QA
+# =============================================================================
+def _forward(x1, y1, p):
+    dx, dy, xs, ys, ang = p
+    ca, sa = np.cos(ang), np.sin(ang)
+    u = xs * x1 + dx
+    v = ys * y1 + dy
+    return u * ca + v * sa, -u * sa + v * ca
+
+
+def _neg_gmm(p, x1, y1, x0, y0, sx0, sy0, f=1.0):
+    xp, yp = _forward(x1, y1, p)
+    sxe = sx0 * f; sye = sy0 * f
+    we = 1.0 / (2 * np.pi * sxe * sye)
+    ax = (xp[:, None] - x0[None, :]) / sxe[None, :]
+    ay = (yp[:, None] - y0[None, :]) / sye[None, :]
+    return -(we[None, :] * np.exp(-0.5 * (ax * ax + ay * ay))).sum()
+
+
+def _neg_gmm_val_grad(p, x1, y1, x0, y0, sx0, sy0, f=1.0):
+    """Negative GMM objective and its analytic gradient (for L-BFGS-B)."""
+    dx, dy, xs, ys, ang = p
+    ca, sa = np.cos(ang), np.sin(ang)
+    xp, yp = _forward(x1, y1, p)
+    sxe = sx0 * f; sye = sy0 * f
+    we = 1.0 / (2 * np.pi * sxe * sye)
+    axm = xp[:, None] - x0[None, :]
+    aym = yp[:, None] - y0[None, :]
+    g = we[None, :] * np.exp(-0.5 * ((axm / sxe[None, :]) ** 2 +
+                                     (aym / sye[None, :]) ** 2))
+    obj = g.sum()
+    Gx = (-g * axm / (sxe[None, :] ** 2)).sum(1)
+    Gy = (-g * aym / (sye[None, :] ** 2)).sum(1)
+    A = Gx * ca - Gy * sa
+    B = Gx * sa + Gy * ca
+    grad = np.array([A.sum(), B.sum(),
+                     np.sum(x1 * A), np.sum(y1 * B),
+                     np.sum(Gx * yp - Gy * xp)])
+    return -obj, -grad          # minimise the negative
+
+
+def gmm_align_cpu(ref_groups, mov_groups, enable_angle=True, enable_scale=True,
+                  anneal_steps=(8.0, 4.0, 2.0, 1.0),
+                  scale_lo=0.99, scale_hi=1.01, trans_lo=-4.0, trans_hi=4.0,
+                  angle_lo=-0.001745, angle_hi=0.001745):
+    """
+    scipy.optimize.minimize (L-BFGS-B, bounded, analytic gradient) fallback
+    following alignment.docx.  Groups are solved sequentially and warm-started
+    from the previous group (parameters drift smoothly in time).  All
+    parameters are hard-bounded (dx,dy in [trans_lo,trans_hi], scale in
+    [scale_lo,scale_hi], angle in [angle_lo,angle_hi]) to prevent the GMM
+    degeneracies.  Returns [G, 5].
+    """
+    G = len(ref_groups)
+    out = np.zeros((G, 5), np.float32)
+    sb = (1.0, 1.0) if not enable_scale else (scale_lo, scale_hi)
+    ab = (0.0, 0.0) if not enable_angle else (angle_lo, angle_hi)
+    bounds = [(trans_lo, trans_hi), (trans_lo, trans_hi), sb, sb, ab]
+
+    def _clip_init(p):
+        return np.array([min(max(p[j], bounds[j][0]), bounds[j][1]) for j in range(5)])
+    prev = None
+    for g in range(G):
+        x0, y0, sx0, sy0 = [np.asarray(a, np.float64) for a in ref_groups[g]]
+        x1, y1 = [np.asarray(a, np.float64) for a in mov_groups[g]]
+        if len(x0) < 3 or len(x1) < 3:
+            out[g] = prev if prev is not None else [0, 0, 1, 1, 0]
+            continue
+        cen = _clip_init(np.array([x0.mean() - x1.mean(), y0.mean() - y1.mean(),
+                                   1.0, 1.0, 0.0]))
+        p = _clip_init(prev.copy()) if prev is not None else cen
+        for f in anneal_steps:
+            res = minimize(_neg_gmm_val_grad, p, jac=True,
+                           args=(x1, y1, x0, y0, sx0, sy0, f),
+                           method="L-BFGS-B", bounds=bounds,
+                           options={"maxiter": 500, "ftol": 1e-10})
+            p = res.x
+        # if the warm-started solve looks worse than a fresh centroid start, retry
+        if prev is not None:
+            v_prev = _neg_gmm(p, x1, y1, x0, y0, sx0, sy0, 1.0)
+            p2 = cen.copy()
+            for f in anneal_steps:
+                res = minimize(_neg_gmm_val_grad, p2, jac=True,
+                               args=(x1, y1, x0, y0, sx0, sy0, f),
+                               method="L-BFGS-B", bounds=bounds,
+                               options={"maxiter": 500, "ftol": 1e-10})
+                p2 = res.x
+            if _neg_gmm(p2, x1, y1, x0, y0, sx0, sy0, 1.0) < v_prev:
+                p = p2
+        if not enable_angle:
+            p[4] = 0.0
+        if not enable_scale:
+            p[2] = 1.0; p[3] = 1.0
+        out[g] = p
+        prev = p.copy()
+    return out
+
+
+# =============================================================================
+# Warp: inverse mapping + Spline interpolation (alignment.docx)
+#
+# The GMM objective uses the docx FORWARD model
+#   x' =  (x_scale*x + dx)*cos(a) + (y_scale*y + dy)*sin(a)
+#   y' = -(x_scale*x + dx)*sin(a) + (y_scale*y + dy)*cos(a)
+# To place the aligned FOV faithfully we invert exactly that forward model
+# (convention='exact', default). This is self-consistent to machine precision:
+#   forward(inverse(X,Y)) == (X,Y).
+#   x1 = ( X*cos - Y*sin - dx) / x_scale
+#   y1 = ( X*sin + Y*cos - dy) / y_scale
+# convention='doc' uses the literal docx inverse
+#   x1 = (X*cos - Y*sin)/x_scale - dx ;  y1 = (X*sin + Y*cos)/y_scale - dy
+# (which differs from the exact inverse by a sub-pixel, scale-dependent offset
+#  because the docx applies dx/dy in a different order than its forward form).
+# =============================================================================
+def warp_fov_doc(image, params, order=5, convention='exact'):
     h, w = image.shape
-    img_f = image.astype(np.float64)
-    pad_y = min(max(int(np.ceil(abs(ty))) + 16, 16), h)
-    pad_x = min(max(int(np.ceil(abs(tx))) + 16, 16), w)
-    padded = np.pad(img_f, ((pad_y, pad_y), (pad_x, pad_x)),
-                    mode='constant', constant_values=0)
-    ph, pw = padded.shape
-    fy = np.fft.fftfreq(ph).reshape(-1, 1)
-    fx = np.fft.fftfreq(pw).reshape(1, -1)
-    phase = np.exp(2j * np.pi * (fx * tx + fy * ty))
-    shifted = np.real(np.fft.ifft2(np.fft.fft2(padded) * phase))
-    result = shifted[pad_y:pad_y + h, pad_x:pad_x + w]
-    return np.clip(result, 0, 65535).astype(np.uint16)
-
-
-# ---------- Fourier triple-shear rotation ----------
-def _fourier_shear_rows(img, amount, cy):
-    h, w = img.shape
-    fx = np.fft.fftfreq(w).reshape(1, -1)
-    rows = np.arange(h, dtype=np.float64).reshape(-1, 1)
-    shifts = amount * (rows - cy)
-    F = np.fft.fft(img, axis=1)
-    return np.real(np.fft.ifft(F * np.exp(2j * np.pi * fx * shifts), axis=1))
-
-
-def _fourier_shear_cols(img, amount, cx):
-    h, w = img.shape
-    fy = np.fft.fftfreq(h).reshape(-1, 1)
-    cols = np.arange(w, dtype=np.float64).reshape(1, -1)
-    shifts = amount * (cols - cx)
-    F = np.fft.fft(img, axis=0)
-    return np.real(np.fft.ifft(F * np.exp(2j * np.pi * fy * shifts), axis=0))
-
-
-def fourier_rotate_2d(img, angle):
-    """Triple-shear Fourier rotation (about image center, theoretically exact)."""
-    if abs(angle) < 1e-10:
-        return img.copy()
-    h, w = img.shape
-    t = -np.tan(angle / 2.0)
-    s = np.sin(angle)
-    max_shift = max(abs(t) * h, abs(s) * w) / 2
-    pad = int(np.ceil(max_shift)) + 8
-    padded = np.pad(img, pad, mode='constant', constant_values=0)
-    ph, pw = padded.shape
-    cy, cx = ph / 2.0, pw / 2.0
-    result = _fourier_shear_rows(padded, t, cy)
-    result = _fourier_shear_cols(result, s, cx)
-    result = _fourier_shear_rows(result, t, cy)
-    return result[pad:pad + h, pad:pad + w]
-
-
-def _compute_effective_translation(tx, ty, angle, scale, cx, cy):
-    ca, sa = np.cos(angle), np.sin(angle)
-    inv_s = 1.0 / scale if abs(scale) > 1e-12 else 1.0
-    dtx = tx - cx
-    dty = ty - cy
-    rx = ca * dtx + sa * dty
-    ry = -sa * dtx + ca * dty
-    return cx + inv_s * rx, cy + inv_s * ry
-
-
-def fourier_affine_2d(image, params, output_shape=None):
-    """Fourier-domain full affine transform."""
-    h, w = image.shape
-    if output_shape is None:
-        output_shape = (h, w)
-    oh, ow = output_shape
-    tx, ty = params['tx'], params['ty']
-    angle = params['angle']
-    scale = params['scale']
-
-    img = image.astype(np.float64)
-    cx, cy = w / 2.0, h / 2.0
-    tx_eff, ty_eff = _compute_effective_translation(tx, ty, angle, scale, cx, cy)
-
-    if abs(scale - 1.0) > 1e-6:
-        zoomed = ndizoom(img, 1.0 / scale, order=5)
-        zh, zw = zoomed.shape
-        tmp = np.zeros((h, w), dtype=np.float64)
-        sy = max(0, (zh - h) // 2); dy = max(0, (h - zh) // 2)
-        sx = max(0, (zw - w) // 2); dx = max(0, (w - zw) // 2)
-        ch_ = min(h - dy, zh - sy); cw_ = min(w - dx, zw - sx)
-        tmp[dy:dy + ch_, dx:dx + cw_] = zoomed[sy:sy + ch_, sx:sx + cw_]
-        img = tmp
-
-    img = fourier_rotate_2d(img, angle)
-
-    pad_y = min(max(int(np.ceil(abs(ty_eff))) + 16, 16), h)
-    pad_x = min(max(int(np.ceil(abs(tx_eff))) + 16, 16), w)
-    padded = np.pad(img, ((pad_y, pad_y), (pad_x, pad_x)), mode='constant')
-    ph, pw = padded.shape
-    fy = np.fft.fftfreq(ph).reshape(-1, 1)
-    fx = np.fft.fftfreq(pw).reshape(1, -1)
-    shifted = np.real(np.fft.ifft2(
-        np.fft.fft2(padded) * np.exp(2j * np.pi * (fx * tx_eff + fy * ty_eff))))
-    img = shifted[pad_y:pad_y + h, pad_x:pad_x + w]
-
-    result = np.zeros((oh, ow), dtype=np.float64)
-    ch_ = min(oh, h); cw_ = min(ow, w)
-    result[:ch_, :cw_] = img[:ch_, :cw_]
-    return np.clip(result, 0, 65535).astype(np.uint16)
-
-
-# ---------- 2D Quintic B-spline ----------
-def spline_warp_2d(image, params, output_shape=None, order=5):
-    """2D B-spline interpolation affine transform."""
-    h, w = image.shape
-    if output_shape is None:
-        output_shape = (h, w)
-    oh, ow = output_shape
-    M = RobustAlignmentEngine.compose_matrix(params).astype(np.float64)
-    out_rows, out_cols = np.mgrid[0:oh, 0:ow].astype(np.float64)
-    src_cols = M[0, 0] * out_cols + M[0, 1] * out_rows + M[0, 2]
-    src_rows = M[1, 0] * out_cols + M[1, 1] * out_rows + M[1, 2]
-    result = map_coordinates(
-        image.astype(np.float64),
-        [src_rows, src_cols],
-        order=order, mode='constant', cval=0.0, prefilter=True)
-    return np.clip(result, 0, 65535).astype(np.uint16)
-
-
-# ---------- Unified interface ----------
-def apply_transform_by_mode(image, params, mode, output_shape=None):
-    """Apply transform by mode. Returns (transformed_image, residual_params)"""
-    tx, ty, angle, scale = params['tx'], params['ty'], params['angle'], params['scale']
-    if output_shape is None:
-        output_shape = image.shape
-
-    if mode == 'spline_warp':
-        out = spline_warp_2d(image, params, output_shape)
-        residual = {'tx': 0.0, 'ty': 0.0, 'angle': 0.0, 'scale': 1.0}
-        return out, residual
-
-    elif mode == 'fourier_affine':
-        out = fourier_affine_2d(image, params, output_shape)
-        residual = {'tx': 0.0, 'ty': 0.0, 'angle': 0.0, 'scale': 1.0}
-        return out, residual
-
-    elif mode == 'fourier_shift':
-        out = fourier_shift_2d(image, tx, ty)
-        if output_shape != image.shape:
-            oh, ow = output_shape
-            tmp = np.zeros((oh, ow), dtype=np.uint16)
-            ch_ = min(oh, out.shape[0]); cw_ = min(ow, out.shape[1])
-            tmp[:ch_, :cw_] = out[:ch_, :cw_]
-            out = tmp
-        residual = {'tx': 0.0, 'ty': 0.0, 'angle': angle, 'scale': scale}
-        return out, residual
-
-    else:
-        raise ValueError(f"Unknown transform mode: {mode}")
-
-
-def transform_coordinates(x, y, params):
-    """Transform localization coordinates from mov to ref coordinate system."""
-    tx, ty = params['tx'], params['ty']
-    a, s = params['angle'], params['scale']
+    dx, dy = params['dx'], params['dy']
+    xs, ys = params['x_scale'], params['y_scale']
+    a = params['angle']
     ca, sa = np.cos(a), np.sin(a)
-    x_t, y_t = x - tx, y - ty
-    inv_s = 1.0 / s if abs(s) > 1e-12 else 1.0
-    return inv_s * (ca * x_t + sa * y_t), inv_s * (-sa * x_t + ca * y_t)
+    ynew, xnew = np.mgrid[0:h, 0:w].astype(np.float64)
+    if convention == 'doc':
+        src_col = (xnew * ca - ynew * sa) / xs - dx
+        src_row = (xnew * sa + ynew * ca) / ys - dy
+    else:  # exact inverse of the docx forward model
+        src_col = (xnew * ca - ynew * sa - dx) / xs
+        src_row = (xnew * sa + ynew * ca - dy) / ys
+    out = map_coordinates(image.astype(np.float64), [src_row, src_col],
+                          order=order, mode='constant', cval=0.0, prefilter=True)
+    return np.clip(out, 0, 65535).astype(np.uint16)
 
 
 # =============================================================================
-# Parameter Dialog (supports 3/4 FOV, with angle/scale toggles)
+# Parameter dialog
 # =============================================================================
 class ParameterDialog:
     def __init__(self):
         self.result = None
         self.root = tk.Tk()
-        self.root.title("Settings — FOV Alignment v4 High-Fidelity (3/4 FOV)")
-        self.root.resizable(True, True)
-        self._center_window(640, 800)
-        self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.root.title("Settings — GMM Point-Cloud FOV Alignment (3/4 FOV)")
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        sc = min(sw / 1920, sh / 1080, 1.0)
+        ww, wh = int(660 * sc), int(880 * sc)
+        self.root.geometry(f"{ww}x{wh}+{(sw-ww)//2}+{(sh-wh)//2}")
+        self._build()
+        self.root.protocol("WM_DELETE_WINDOW", self._cancel)
         self.root.mainloop()
 
-    def _center_window(self, w, h):
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        # Scale to fit screen (reference: 1920x1080)
-        scale = min(sw / 1920, sh / 1080, 1.0)
-        w = int(w * scale)
-        h = int(h * scale)
-        self.root.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+    def _row(self, parent, r, label, default, width=10):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky='e', padx=5, pady=2)
+        v = tk.StringVar(value=str(default))
+        ttk.Entry(parent, textvariable=v, width=width).grid(row=r, column=1, sticky='w', padx=5)
+        return v
 
-    def _build_ui(self):
-        frame = ttk.Frame(self.root, padding=18)
-        frame.pack(fill='both', expand=True)
+    def _build(self):
+        f = ttk.Frame(self.root, padding=14)
+        f.pack(fill='both', expand=True)
+        R = 0
+        ttk.Label(f, text="Point-Cloud (GMM) Alignment — alignment.docx method",
+                  font=('Arial', 12, 'bold')).grid(row=R, column=0, columnspan=4, pady=(0, 8)); R += 1
 
-        ttk.Label(frame, text="Image Parameters (v4 High-Fidelity Interpolation, 3/4 FOV)",
-                  font=('Arial', 13, 'bold')).grid(
-            row=0, column=0, columnspan=4, pady=(0, 10))
+        ttk.Label(f, text="Image", font=('Arial', 10, 'bold')).grid(
+            row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_ch = self._row(f, R, "Frames:", 30000); self.v_w = self._row2(f, R, "Width:", 512); R += 1
+        self.v_h = self._row(f, R, "Height:", 512); self.v_batch = self._row2(f, R, "I/O Batch:", 200); R += 1
+        self.v_crop = self._row(f, R, "Crop Size:", 180)
+        self.v_every = self._row2(f, R, "Group / align every (frames):", 200); R += 1
 
-        # --- Basic Parameters ---
-        ttk.Label(frame, text="Basic Parameters", font=('Arial', 11, 'bold')).grid(
-            row=1, column=0, columnspan=4, sticky='w', pady=(5, 3))
-
-        for i, (lb, dv) in enumerate([
-            ("Channels:", "10000"), ("Image Width:", "512"), ("Image Height:", "512")]):
-            ttk.Label(frame, text=lb).grid(row=2+i, column=0, sticky='e', padx=5, pady=3)
-        self.basic_vars_l = []
-        for i, dv in enumerate(["10000", "512", "512"]):
-            var = tk.StringVar(value=dv)
-            ttk.Entry(frame, textvariable=var, width=10).grid(row=2+i, column=1, sticky='w', padx=5)
-            self.basic_vars_l.append(var)
-
-        for i, (lb, dv) in enumerate([
-            ("I/O Batch:", "200"), ("Crop Size:", "180"), ("Spot Thr %:", "50")]):
-            ttk.Label(frame, text=lb).grid(row=2+i, column=2, sticky='e', padx=5, pady=3)
-        self.basic_vars_r = []
-        for i, dv in enumerate(["200", "180", "50"]):
-            var = tk.StringVar(value=dv)
-            ttk.Entry(frame, textvariable=var, width=10).grid(row=2+i, column=3, sticky='w', padx=5)
-            self.basic_vars_r.append(var)
-
-        # --- Alignment Parameters ---
-        ttk.Separator(frame, orient='horizontal').grid(
-            row=5, column=0, columnspan=4, sticky='ew', pady=8)
-        ttk.Label(frame, text="Alignment Parameters", font=('Arial', 11, 'bold')).grid(
-            row=6, column=0, columnspan=4, sticky='w', pady=(0, 3))
-
-        ttk.Label(frame, text="Align Interval (frames):").grid(row=7, column=0, sticky='e', padx=5)
-        self.var_align_every = tk.StringVar(value="200")
-        ttk.Entry(frame, textvariable=self.var_align_every, width=10).grid(row=7, column=1, sticky='w', padx=5)
-
-        ttk.Label(frame, text="Outlier Threshold (σ):").grid(row=7, column=2, sticky='e', padx=5)
-        self.var_outlier_thresh = tk.StringVar(value="3.0")
-        ttk.Entry(frame, textvariable=self.var_outlier_thresh, width=10).grid(row=7, column=3, sticky='w', padx=5)
-
-        # --- ★ Rotation/Scale Toggles (new) ---
-        ttk.Separator(frame, orient='horizontal').grid(
-            row=8, column=0, columnspan=4, sticky='ew', pady=8)
-        ttk.Label(frame, text="★ Alignment Component Toggles",
-                  font=('Arial', 11, 'bold'), foreground='#006600').grid(
-            row=9, column=0, columnspan=4, sticky='w', pady=(0, 3))
-
-        self.var_enable_angle = tk.BooleanVar(value=True)
-        self.var_enable_scale = tk.BooleanVar(value=True)
-        ttk.Checkbutton(frame, text="Compute rotation (angle)  — disabled means angle=0",
-                        variable=self.var_enable_angle).grid(
-            row=10, column=0, columnspan=4, sticky='w', padx=20, pady=2)
-        ttk.Checkbutton(frame, text="Compute scale factor  — disabled means scale=1",
-                        variable=self.var_enable_scale).grid(
-            row=11, column=0, columnspan=4, sticky='w', padx=20, pady=2)
-
-        # --- Transform Mode ---
-        ttk.Separator(frame, orient='horizontal').grid(
-            row=12, column=0, columnspan=4, sticky='ew', pady=8)
-        ttk.Label(frame, text="★ Image Transform Mode",
-                  font=('Arial', 11, 'bold'), foreground='#CC3300').grid(
-            row=13, column=0, columnspan=4, sticky='w', pady=(0, 3))
-
-        self.var_transform_mode = tk.StringVar(value='spline_warp')
-        for i, (key, desc) in enumerate(TRANSFORM_MODES.items()):
-            ttk.Radiobutton(frame, text=desc,
-                            variable=self.var_transform_mode, value=key).grid(
-                row=14+i, column=0, columnspan=4, sticky='w', padx=20, pady=1)
-
-        # --- Number of FOVs Selection ---
-        ttk.Separator(frame, orient='horizontal').grid(
-            row=17, column=0, columnspan=4, sticky='ew', pady=8)
-
-        fov_num_frame = ttk.Frame(frame)
-        fov_num_frame.grid(row=18, column=0, columnspan=4, sticky='w', pady=(0, 3))
-        ttk.Label(fov_num_frame, text="Number of FOVs",
-                  font=('Arial', 11, 'bold')).pack(side='left')
-        self.var_num_fovs = tk.IntVar(value=3)
-        ttk.Radiobutton(fov_num_frame, text="3 FOV", variable=self.var_num_fovs,
-                        value=3, command=self._toggle_fov4).pack(side='left', padx=(15, 5))
-        ttk.Radiobutton(fov_num_frame, text="4 FOV", variable=self.var_num_fovs,
-                        value=4, command=self._toggle_fov4).pack(side='left', padx=5)
-
-        # --- FOV Centers ---
-        ttk.Label(frame, text="FOV Center Coordinates (x, y)",
-                  font=('Arial', 11, 'bold')).grid(
-            row=19, column=0, columnspan=4, sticky='w', pady=(5, 3))
-
-        fov_defaults = [(400, 414), (261, 273), (119, 130), (82, 106)]
-        fov_labels = ["FOV1:", "FOV2 (ref):", "FOV3:", "FOV4:"]
-        self.fov_vars = []
-        self.fov4_widgets = []
-        for i, (dx, dy) in enumerate(fov_defaults):
-            ttk.Label(frame, text=fov_labels[i]).grid(row=20+i, column=0, sticky='e', padx=5, pady=3)
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        ttk.Label(f, text="FOV count & centres", font=('Arial', 10, 'bold')).grid(
+            row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_nfov = tk.IntVar(value=3)
+        fr = ttk.Frame(f); fr.grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
+        ttk.Radiobutton(fr, text="3 FOV", variable=self.v_nfov, value=3, command=self._toggle_fov4).pack(side='left', padx=6)
+        ttk.Radiobutton(fr, text="4 FOV", variable=self.v_nfov, value=4, command=self._toggle_fov4).pack(side='left', padx=6)
+        defaults = [(400, 414), (261, 273), (119, 130), (82, 106)]
+        labels = ["FOV1:", "FOV2 (ref):", "FOV3:", "FOV4:"]
+        self.fov_vars = []; self.fov4_widgets = []
+        for i, (dx, dy) in enumerate(defaults):
+            lb = ttk.Label(f, text=labels[i]); lb.grid(row=R, column=0, sticky='e', padx=5)
             xv, yv = tk.StringVar(value=str(dx)), tk.StringVar(value=str(dy))
-            lx = ttk.Label(frame, text="x=")
-            lx.grid(row=20+i, column=1, sticky='w', padx=(5, 0))
-            ex = ttk.Entry(frame, textvariable=xv, width=7)
-            ex.grid(row=20+i, column=1, sticky='e', padx=5)
-            ly = ttk.Label(frame, text="y=")
-            ly.grid(row=20+i, column=2, sticky='w', padx=(5, 0))
-            ey = ttk.Entry(frame, textvariable=yv, width=7)
-            ey.grid(row=20+i, column=2, sticky='e', padx=5)
+            ex = ttk.Entry(f, textvariable=xv, width=7); ex.grid(row=R, column=1, sticky='w', padx=2)
+            ey = ttk.Entry(f, textvariable=yv, width=7); ey.grid(row=R, column=2, sticky='w', padx=2)
             self.fov_vars.append((xv, yv))
             if i == 3:
-                self.fov4_widgets = [lx, ex, ly, ey]
+                self.fov4_widgets += [lb, ex, ey]
+            R += 1
 
-        # Store FOV4 label separately
-        self.fov4_label = frame.grid_slaves(row=23, column=0)
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        ttk.Label(f, text="Camera (photon conversion for detection)",
+                  font=('Arial', 10, 'bold')).grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_emg = self._row(f, R, "EM Gain:", 200.0); self.v_bl = self._row2(f, R, "Baseline:", 200.0); R += 1
+        self.v_qe = self._row(f, R, "QE:", 1.0); self.v_sens = self._row2(f, R, "Sensitivity:", 15.13); R += 1
 
-        # Initially hide FOV4 if num_fovs == 3
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        ttk.Label(f, text="Gaussian MLE fit (silm_gauss_fit.dll)",
+                  font=('Arial', 10, 'bold')).grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_psf = self._row(f, R, "PSF sigma init:", 1.3); self.v_fititer = self._row2(f, R, "Fit iters:", 200); R += 1
+        self.v_smin = self._row(f, R, "sigma min (px):", 0.6); self.v_smax = self._row2(f, R, "sigma max (px):", 5.0); R += 1
+
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        ttk.Label(f, text="GMM registration (gmm_align.dll)",
+                  font=('Arial', 10, 'bold')).grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_giter = self._row(f, R, "GMM iters:", 400); self.v_anneal = self._row2(f, R, "sigma anneal x:", 8.0); R += 1
+        self.v_slo = self._row(f, R, "scale min:", 0.99); self.v_shi = self._row2(f, R, "scale max:", 1.01); R += 1
+        self.v_tlo = self._row(f, R, "dx/dy min (px):", -4.0); self.v_thi = self._row2(f, R, "dx/dy max (px):", 4.0); R += 1
+        self.v_alo = self._row(f, R, "angle min (deg):", -0.1); self.v_ahi = self._row2(f, R, "angle max (deg):", 0.1); R += 1
+
+        self.v_angle = tk.BooleanVar(value=True); self.v_scale = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Compute rotation (angle)", variable=self.v_angle).grid(
+            row=R, column=0, columnspan=2, sticky='w', padx=10); 
+        ttk.Checkbutton(f, text="Compute scale (x/y)", variable=self.v_scale).grid(
+            row=R, column=2, columnspan=2, sticky='w', padx=10); R += 1
+
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        self.v_batch_out = tk.BooleanVar(value=False)
+        self.v_verify = tk.BooleanVar(value=True)
+        self.v_bigtiff = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Also save per-group batch_aligned.tif", variable=self.v_batch_out).grid(
+            row=R, column=0, columnspan=4, sticky='w', padx=10); R += 1
+        ttk.Checkbutton(f, text="Save verification plots", variable=self.v_verify).grid(
+            row=R, column=0, columnspan=2, sticky='w', padx=10)
+        ttk.Checkbutton(f, text="BigTIFF (>4GB)", variable=self.v_bigtiff).grid(
+            row=R, column=2, columnspan=2, sticky='w', padx=10); R += 1
+
+        bf = ttk.Frame(f); bf.grid(row=R, column=0, columnspan=4, pady=10)
+        ttk.Button(bf, text="OK", width=12, command=self._ok).pack(side='left', padx=8)
+        ttk.Button(bf, text="Cancel", width=12, command=self._cancel).pack(side='left', padx=8)
         self._toggle_fov4()
 
-        ttk.Label(frame, text="Tip: Disabling rotation/scale speeds up alignment and reduces degrees of freedom, suitable for translation-only scenarios",
-                  foreground='#0066AA', wraplength=560).grid(
-            row=25, column=0, columnspan=4, pady=(8, 0))
-
-        btn_frame = ttk.Frame(frame)
-        btn_frame.grid(row=26, column=0, columnspan=4, pady=12)
-        ttk.Button(btn_frame, text="OK", command=self._on_ok, width=12).pack(side='left', padx=10)
-        ttk.Button(btn_frame, text="Cancel", command=self._on_cancel, width=12).pack(side='left', padx=10)
+    def _row2(self, parent, r, label, default, width=10):
+        ttk.Label(parent, text=label).grid(row=r, column=2, sticky='e', padx=5, pady=2)
+        v = tk.StringVar(value=str(default))
+        ttk.Entry(parent, textvariable=v, width=width).grid(row=r, column=3, sticky='w', padx=5)
+        return v
 
     def _toggle_fov4(self):
-        show = self.var_num_fovs.get() == 4
+        show = self.v_nfov.get() == 4
         for w in self.fov4_widgets:
-            if show:
-                w.grid()
-            else:
-                w.grid_remove()
-        for w in self.fov4_label:
-            if show:
-                w.grid()
-            else:
-                w.grid_remove()
+            (w.grid() if show else w.grid_remove())
 
-    def _on_ok(self):
+    def _ok(self):
         try:
-            ae = int(self.var_align_every.get())
-            ot = float(self.var_outlier_thresh.get())
-            if ae < 1: raise ValueError("Align interval must be >= 1")
-            if ot < 0: raise ValueError("Outlier threshold must be >= 0")
-            num_fovs = self.var_num_fovs.get()
+            n = self.v_nfov.get()
             self.result = {
-                'ch': int(self.basic_vars_l[0].get()),
-                'w': int(self.basic_vars_l[1].get()),
-                'h': int(self.basic_vars_l[2].get()),
-                'batch_size': int(self.basic_vars_r[0].get()),
-                'crop_size': int(self.basic_vars_r[1].get()),
-                'spot_threshold_pct': float(self.basic_vars_r[2].get()),
-                'align_every': ae,
-                'outlier_threshold': ot,
-                'transform_mode': self.var_transform_mode.get(),
-                'enable_angle': self.var_enable_angle.get(),
-                'enable_scale': self.var_enable_scale.get(),
-                'num_fovs': num_fovs,
-                'fov_centers': [
-                    (int(self.fov_vars[i][0].get()), int(self.fov_vars[i][1].get()))
-                    for i in range(num_fovs)],
+                'ch': int(self.v_ch.get()), 'w': int(self.v_w.get()), 'h': int(self.v_h.get()),
+                'batch_size': int(self.v_batch.get()), 'crop_size': int(self.v_crop.get()),
+                'align_every': int(self.v_every.get()), 'num_fovs': n,
+                'fov_centers': [(int(self.fov_vars[i][0].get()), int(self.fov_vars[i][1].get()))
+                                for i in range(n)],
+                'em_gain': float(self.v_emg.get()), 'baseline': float(self.v_bl.get()),
+                'qe': float(self.v_qe.get()), 'sensitivity': float(self.v_sens.get()),
+                'psf_sigma': float(self.v_psf.get()), 'fit_iters': int(self.v_fititer.get()),
+                'sigma_min': float(self.v_smin.get()), 'sigma_max': float(self.v_smax.get()),
+                'gmm_iters': int(self.v_giter.get()), 'anneal0': float(self.v_anneal.get()),
+                'scale_lo': float(self.v_slo.get()), 'scale_hi': float(self.v_shi.get()),
+                'trans_lo': float(self.v_tlo.get()), 'trans_hi': float(self.v_thi.get()),
+                'angle_lo_deg': float(self.v_alo.get()), 'angle_hi_deg': float(self.v_ahi.get()),
+                'enable_angle': self.v_angle.get(), 'enable_scale': self.v_scale.get(),
+                'save_batch': self.v_batch_out.get(), 'save_verify': self.v_verify.get(),
+                'bigtiff': self.v_bigtiff.get(),
             }
             self.root.destroy()
         except ValueError as e:
             messagebox.showerror("Error", str(e))
 
-    def _on_cancel(self):
+    def _cancel(self):
         self.result = None
         self.root.destroy()
 
 
 # =============================================================================
-# Save Options Dialog
+# Per-FOV interactive detection (with background region + Back / Next / Cancel)
 # =============================================================================
-class SaveOptionsDialog:
-    def __init__(self, num_fovs=3):
-        self.num_fovs = num_fovs
-        self.result = None
-        self.root = tk.Tk()
-        self.root.title("Save Options")
-        self.root.resizable(True, True)
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        scale = min(sw / 1920, sh / 1080, 1.0)
-        ww, wh = int(500 * scale), int(440 * scale)
-        self.root.geometry(f"{ww}x{wh}+{(sw-ww)//2}+{(sh-wh)//2}")
-        self._build_ui()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_cancel)
-        self.root.mainloop()
-
-    def _build_ui(self):
-        f = ttk.Frame(self.root, padding=20)
-        f.pack(fill='both', expand=True)
-        ttk.Label(f, text=f"Select Output ({self.num_fovs} FOV)", font=('Arial', 13, 'bold')).pack(pady=(0, 12))
-        self.vars = {}
-        for key, txt, dfl in [
-            ('save_batch_aligned', f'Batch alignment (FOV*_batch_aligned.tif)', True),
-            ('save_spline_aligned', f'Spline per-frame alignment (FOV*_spline_align.tif)', True),
-            ('save_combined', '★ Combined FOV overlay (combined_sum.tif, pixel sum)', True),
-            ('save_spline_plot', 'Parameter curve plot (spline_params.png)', True),
-            ('save_verify_plots', 'Verification plots (verify_*.png)', True),
-            ('save_params_csv', 'Full transform parameter CSV', True),
-            ('save_residual_csv', 'Residual parameter CSV (for coordinate post-processing)', False),
-        ]:
-            v = tk.BooleanVar(value=dfl)
-            ttk.Checkbutton(f, text=txt, variable=v).pack(anchor='w', pady=2, padx=10)
-            self.vars[key] = v
-        ttk.Separator(f, orient='horizontal').pack(fill='x', pady=8)
-        self.var_fmt = tk.StringVar(value='tif')
-        ff = ttk.Frame(f)
-        ff.pack(anchor='w', padx=10)
-        ttk.Label(ff, text="TIF Format:").pack(side='left')
-        ttk.Radiobutton(ff, text="TIFF", variable=self.var_fmt, value='tif').pack(side='left', padx=6)
-        ttk.Radiobutton(ff, text="BigTIFF (>4GB)", variable=self.var_fmt, value='bigtiff').pack(side='left', padx=6)
-        bf = ttk.Frame(f)
-        bf.pack(pady=12)
-        ttk.Button(bf, text="OK", command=self._ok, width=10).pack(side='left', padx=8)
-        ttk.Button(bf, text="Skip", command=self._skip, width=10).pack(side='left', padx=8)
-        ttk.Button(bf, text="Cancel", command=self._on_cancel, width=10).pack(side='left', padx=8)
-
-    def _ok(self):
-        self.result = {k: v.get() for k, v in self.vars.items()}
-        self.result['tif_format'] = self.var_fmt.get()
-        self.root.destroy()
-
-    def _skip(self):
-        self.result = {k: False for k in self.vars}
-        self.result['tif_format'] = 'tif'
-        self.root.destroy()
-
-    def _on_cancel(self):
-        self.result = None
-        self.root.destroy()
-
-
-# =============================================================================
-# Interactive FOV Center Selector (supports 3/4 FOV)
-# =============================================================================
-class InteractiveFOVSelector:
-    ALL_COLORS = [(255, 100, 100), (100, 255, 100), (100, 100, 255), (255, 200, 50)]
-    ALL_LABELS = ["FOV1", "FOV2 (ref)", "FOV3", "FOV4"]
-
-    def __init__(self, dat_file, img_w, img_h, initial_centers, initial_crop_size):
-        self.dat_file, self.img_w, self.img_h = dat_file, img_w, img_h
-        self.num_fovs = len(initial_centers)
-        self.circle_centers = list(initial_centers)
-        self.circle_radius = initial_crop_size // 2
-        self.dragging_idx = -1
-        self.pct_low, self.pct_high = 1, 100
-        self.gamma_x10, self.clahe_x10 = 10, 0
-        with open(dat_file, "rb") as f:
-            raw = np.fromfile(f, dtype=np.uint16, count=img_h * img_w)
-        self.frame_f = raw.reshape((img_h, img_w)).astype(np.float64)
-        self.base_image = None
-        self._update_base()
-
-    def _update_base(self):
-        vmin = np.percentile(self.frame_f, self.pct_low)
-        vmax = np.percentile(self.frame_f, self.pct_high)
-        if vmax - vmin < 1e-6: vmax = vmin + 1.0
-        n = np.clip((self.frame_f - vmin) / (vmax - vmin), 0, 1)
-        g = max(0.01, self.gamma_x10 / 10.0)
-        u8 = (np.power(n, g) * 255).astype(np.uint8)
-        cl = self.clahe_x10 / 10.0
-        if cl > 0.05:
-            u8 = cv2.createCLAHE(clipLimit=cl, tileGridSize=(8, 8)).apply(u8)
-        self.base_image = cv2.merge([u8, u8, u8])
-
-    def _on_pct_low(self, v):
-        self.pct_low = v
-        if self.pct_low >= self.pct_high: self.pct_high = min(100, self.pct_low + 1)
-        self._update_base()
-
-    def _on_pct_high(self, v):
-        self.pct_high = v
-        if self.pct_high <= self.pct_low: self.pct_low = max(0, self.pct_high - 1)
-        self._update_base()
-
-    def _on_gamma(self, v):
-        self.gamma_x10 = max(1, v); self._update_base()
-
-    def _on_clahe(self, v):
-        self.clahe_x10 = v; self._update_base()
-
-    def _mouse_cb(self, event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            for i, (cx, cy) in enumerate(self.circle_centers):
-                if np.sqrt((cx - x)**2 + (cy - y)**2) < self.circle_radius:
-                    self.dragging_idx = i; break
-        elif event == cv2.EVENT_MOUSEMOVE and self.dragging_idx >= 0:
-            self.circle_centers[self.dragging_idx] = (
-                max(0, min(x, self.img_w - 1)), max(0, min(y, self.img_h - 1)))
-        elif event == cv2.EVENT_LBUTTONUP:
-            self.dragging_idx = -1
-
-    def run(self):
-        root = tk.Tk(); root.title("Instructions"); root.resizable(False, False)
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        scale = min(sw / 1920, sh / 1080, 1.0)
-        ww, wh = int(520 * scale), int(200 * scale)
-        root.geometry(f"{ww}x{wh}+{(sw-ww)//2}+{(sh-wh)//2}")
-        tk.Label(root, text=(
-            f"Drag circles to move FOV centers ({self.num_fovs} FOV)\n"
-            "U/D = adjust radius    Q = OK\n"
-            "Trackbars adjust contrast: Low%, High%, Gamma, CLAHE"),
-            justify='left', font=('Consolas', 11)).pack(padx=20, pady=15)
-        tk.Button(root, text="Got it", command=root.destroy, width=10).pack(pady=5)
-        root.mainloop()
-
-        win = "FOV Center Selector | Q=confirm"
-        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(win, min(self.img_w, int(sw * 0.6)), min(self.img_h, int(sh * 0.8)))
-        cv2.setMouseCallback(win, self._mouse_cb)
-        cv2.createTrackbar("Low%", win, self.pct_low, 49, self._on_pct_low)
-        cv2.createTrackbar("High%", win, self.pct_high, 100, self._on_pct_high)
-        cv2.createTrackbar("Gamma(x10)", win, self.gamma_x10, 50, self._on_gamma)
-        cv2.createTrackbar("CLAHE(x10)", win, self.clahe_x10, 40, self._on_clahe)
-
-        while True:
-            disp = self.base_image.copy()
-            for i in range(self.num_fovs):
-                cx, cy = self.circle_centers[i]
-                c = self.ALL_COLORS[i]
-                cv2.circle(disp, (cx, cy), self.circle_radius, c, 2)
-                cv2.line(disp, (cx-8, cy), (cx+8, cy), c, 1)
-                cv2.line(disp, (cx, cy-8), (cx, cy+8), c, 1)
-                ly = cy - self.circle_radius - 8
-                if ly < 15: ly = cy + self.circle_radius + 20
-                cv2.putText(disp, f"{self.ALL_LABELS[i]} ({cx},{cy})",
-                            (cx-40, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.45, c, 1, cv2.LINE_AA)
-            cv2.imshow(win, disp)
-            key = cv2.waitKey(30) & 0xFF
-            if key == ord('u'): self.circle_radius += 5
-            elif key == ord('d'): self.circle_radius = max(5, self.circle_radius - 5)
-            elif key == ord('q'): break
-
-        cv2.destroyAllWindows()
-        for _ in range(5): cv2.waitKey(1)
-        print(f"  FOV centers: {self.circle_centers}, radius: {self.circle_radius}")
-        return self.circle_centers, self.circle_radius
-
-
-# =============================================================================
-# Intensity Normalization + Spot Detection
-# =============================================================================
-class IntensityNormalizer:
-    @staticmethod
-    def full_normalize(img):
-        f = img.astype(np.float64)
-        vmin, vmax = np.percentile(f, 1), np.percentile(f, 99.5)
-        if vmax - vmin < 1e-6: return np.zeros(img.shape, dtype=np.uint8)
-        u8 = (np.clip((f - vmin) / (vmax - vmin), 0, 1) * 255).astype(np.uint8)
-        return cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(u8)
-
-
-class SpotDetector:
-    @staticmethod
-    def detect_spots_subpixel(img, threshold_pct=50, min_distance=5,
-                               sigma_detect=1.5, roi_half=4):
-        f = img.astype(np.float64)
-        sm = gaussian_filter(f, sigma=sigma_detect)
-        mask = sm > np.percentile(sm, threshold_pct)
-        peaks = (sm == maximum_filter(sm, size=min_distance*2+1)) & mask
-        coords = np.argwhere(peaks)
-        if len(coords) == 0: return np.array([]).reshape(0, 2)
-        h, w = f.shape
-        refined = []
-        for py, px in coords:
-            y0, y1 = max(0, py-roi_half), min(h, py+roi_half+1)
-            x0, x1 = max(0, px-roi_half), min(w, px+roi_half+1)
-            roi = f[y0:y1, x0:x1] - np.min(f[y0:y1, x0:x1])
-            total = roi.sum()
-            if total < 1e-6: refined.append((float(py), float(px))); continue
-            yy, xx = np.mgrid[y0:y1, x0:x1]
-            refined.append((np.sum(yy*roi)/total, np.sum(xx*roi)/total))
-        return np.array(refined)
-
-
-# =============================================================================
-# Alignment Engine (with enable_angle / enable_scale support)
-# =============================================================================
-class RobustAlignmentEngine:
-    def __init__(self, spot_threshold_pct=50, enable_angle=True, enable_scale=True):
-        self.spot_threshold_pct = spot_threshold_pct
-        self.enable_angle = enable_angle
-        self.enable_scale = enable_scale
-        self.normalizer = IntensityNormalizer()
-        self.detector = SpotDetector()
-
-    def _mask_params(self, params):
-        """Apply enable_angle / enable_scale toggles, force zero/one."""
-        p = params.copy()
-        if not self.enable_angle:
-            p['angle'] = 0.0
-        if not self.enable_scale:
-            p['scale'] = 1.0
-        return p
-
-    def _mask_matrix(self, M):
-        """Decompose matrix parameters, apply mask, recompose matrix."""
-        p = self.decompose_matrix(M)
-        p = self._mask_params(p)
-        return self.compose_matrix(p), p
-
-    def _get_ecc_motion_type(self):
-        """Select ECC motion model based on toggles.
-        - angle=off, scale=off → TRANSLATION (shift only, 2 DOF)
-        - angle=on,  scale=off → EUCLIDEAN  (shift+rotation, 3 DOF)
-        - angle=on,  scale=on  → EUCLIDEAN  (shift+rotation+implicit scale, refined by spots)
-        - angle=off, scale=on  → EUCLIDEAN  (use EUCLIDEAN, then mask angle)
-        Note: OpenCV ECC has no "shift+scale without rotation" mode, so use EUCLIDEAN then mask.
-        """
-        if not self.enable_angle and not self.enable_scale:
-            return cv2.MOTION_TRANSLATION
-        else:
-            return cv2.MOTION_EUCLIDEAN
-
-    def align(self, ref, mov, verbose=True):
-        ref_n = self.normalizer.full_normalize(ref)
-        mov_n = self.normalizer.full_normalize(mov)
-        if verbose:
-            print(f"      Normalize: ref=[{ref.min():.0f},{ref.max():.0f}] mov=[{mov.min():.0f},{mov.max():.0f}]")
-            flags = []
-            flags.append(f"angle={'ON' if self.enable_angle else 'OFF'}")
-            flags.append(f"scale={'ON' if self.enable_scale else 'OFF'}")
-            print(f"      Toggles: {', '.join(flags)}")
-
-        tx_ph, ty_ph = self._phase_corr(ref_n, mov_n)
-        if verbose: print(f"      Phase correlation: tx={tx_ph:.2f}, ty={ty_ph:.2f}")
-
-        M_sp, p_sp, nm = self._spot_match(ref, mov, ref_n, mov_n, tx_ph, ty_ph, verbose)
-        # mask angle/scale
-        p_sp = self._mask_params(p_sp)
-        M_sp = self.compose_matrix(p_sp)
-
-        if nm >= 5:
-            M_e, p_e = self._ecc(ref_n, mov_n, M_sp, verbose)
-            if M_e is not None:
-                p_e = self._mask_params(p_e)
-                M_e = self.compose_matrix(p_e)
-                return M_e, p_e, f"spot({nm})+ECC"
-            return M_sp, p_sp, f"spot({nm})"
-
-        if verbose: print(f"      Insufficient spots ({nm}), using phase+ECC")
-        M_ph = np.eye(2, 3, dtype=np.float32); M_ph[0,2]=tx_ph; M_ph[1,2]=ty_ph
-        M_e, p_e = self._ecc(ref_n, mov_n, M_ph, verbose)
-        if M_e is not None:
-            p_e = self._mask_params(p_e)
-            M_e = self.compose_matrix(p_e)
-            return M_e, p_e, "phase+ECC"
-        p_ph = {'tx': tx_ph, 'ty': ty_ph, 'angle': 0.0, 'scale': 1.0}
-        return M_ph, p_ph, "phase_only"
-
-    def _phase_corr(self, ref_u8, mov_u8):
-        h, w = ref_u8.shape
-        win = np.outer(np.hanning(h), np.hanning(w))
-        Fr = np.fft.fft2(ref_u8.astype(np.float64) * win)
-        Fm = np.fft.fft2(mov_u8.astype(np.float64) * win)
-        cross = Fr * np.conj(Fm)
-        mag = np.abs(cross); mag[mag<1e-10]=1e-10
-        corr = np.real(np.fft.ifft2(cross / mag))
-        py, px = np.unravel_index(np.argmax(corr), corr.shape)
-        if py > h//2: py -= h
-        if px > w//2: px -= w
-        return float(px), float(py)
-
-    def _spot_match(self, ref_raw, mov_raw, ref_n, mov_n, tx_i, ty_i, verbose):
-        sr = self.detector.detect_spots_subpixel(ref_raw, self.spot_threshold_pct)
-        sm = self.detector.detect_spots_subpixel(mov_raw, self.spot_threshold_pct)
-        if verbose: print(f"      Spots: ref={len(sr)}, mov={len(sm)}")
-        zero = (np.eye(2,3,dtype=np.float32), {'tx':0.,'ty':0.,'angle':0.,'scale':1.})
-        if len(sr)<5 or len(sm)<5: return *zero, 0
-        sms = sm.copy(); sms[:,0]+=ty_i; sms[:,1]+=tx_i
-        tree = cKDTree(sr); d, idx = tree.query(sms, k=1)
-        valid = d < 5.0
-        if np.sum(valid)<4: valid = d < 10.0
-        nm = int(np.sum(valid))
-        if nm < 4: return *zero, nm
-        pr = sr[idx[valid]][:,::-1].astype(np.float32).reshape(-1,1,2)
-        pm = sm[valid][:,::-1].astype(np.float32).reshape(-1,1,2)
-
-        # Select estimation method based on toggles
-        if self.enable_angle or self.enable_scale:
-            # Use estimateAffinePartial2D (shift+rotation+uniform scale)
-            M, inl = cv2.estimateAffinePartial2D(pm, pr, method=cv2.RANSAC,
-                                                  ransacReprojThreshold=3.0)
-        else:
-            # Translation only: use estimateAffinePartial2D then mask
-            M, inl = cv2.estimateAffinePartial2D(pm, pr, method=cv2.RANSAC,
-                                                  ransacReprojThreshold=3.0)
-
-        if M is None: return *zero, 0
-        ni = int(inl.sum()) if inl is not None else nm
-        if verbose: print(f"      Matching: {nm} pairs, {ni} inliers")
-        return M, self.decompose_matrix(M), ni
-
-    def _ecc(self, ref_u8, mov_u8, M_init, verbose):
-        try:
-            motion_type = self._get_ecc_motion_type()
-            if motion_type == cv2.MOTION_TRANSLATION:
-                # MOTION_TRANSLATION needs 2x3 matrix, but only optimizes tx/ty
-                w = np.eye(2, 3, dtype=np.float32)
-                w[0, 2] = M_init[0, 2]
-                w[1, 2] = M_init[1, 2]
-            else:
-                w = M_init.copy().astype(np.float32)
-
-            cc, r = cv2.findTransformECC(ref_u8, mov_u8, w, motion_type,
-                (cv2.TERM_CRITERIA_EPS|cv2.TERM_CRITERIA_COUNT, 5000, 1e-9), None, 5)
-            if verbose:
-                motion_name = {cv2.MOTION_TRANSLATION: 'TRANSLATION',
-                               cv2.MOTION_EUCLIDEAN: 'EUCLIDEAN'}
-                print(f"      ECC ({motion_name.get(motion_type, '?')}): cc={cc:.6f}")
-            return r, self.decompose_matrix(r)
-        except cv2.error as e:
-            if verbose: print(f"      ECC failed: {e}")
-            return None, None
-
-    @staticmethod
-    def decompose_matrix(M):
-        return {'tx':float(M[0,2]),'ty':float(M[1,2]),
-                'angle':float(np.arctan2(M[1,0],M[0,0])),
-                'scale':float(np.sqrt(M[0,0]**2+M[1,0]**2))}
-
-    @staticmethod
-    def compose_matrix(params):
-        a, s = params['angle'], params['scale']
-        M = np.zeros((2, 3), dtype=np.float32)
-        M[0,0]=s*np.cos(a); M[0,1]=-s*np.sin(a); M[0,2]=params['tx']
-        M[1,0]=s*np.sin(a); M[1,1]=s*np.cos(a);  M[1,2]=params['ty']
-        return M
-
-
-# =============================================================================
-# Helpers
-# =============================================================================
-def compute_crop_regions(fov_centers, crop_size, img_h, img_w):
-    half = crop_size // 2
-    regions = []
-    for cx, cy in fov_centers:
-        ys = max(0, cy - half); ye = ys + crop_size
-        if ye > img_h: ye = img_h; ys = ye - crop_size
-        xs = max(0, cx - half); xe = xs + crop_size
-        if xe > img_w: xe = img_w; xs = xe - crop_size
-        regions.append((ys, ye, xs, xe))
-    return regions
-
-
-def fix_outlier_params(batch_params, threshold_sigma, label_name=""):
-    if threshold_sigma <= 0 or len(batch_params) < 3:
-        return [p.copy() for p in batch_params], 0
-    fixed = [p.copy() for p in batch_params]
-    n_fixed = 0
-    for key in ['tx', 'ty', 'angle', 'scale']:
-        vals = np.array([p[key] for p in batch_params], dtype=np.float64)
-        n = len(vals)
-        med = np.median(vals)
-        mad = np.median(np.abs(vals - med)) * 1.4826
-        if mad < 1e-12: mad = np.std(vals)
-        if mad < 1e-12: continue
-        thr = threshold_sigma * mad
-        is_out = np.abs(vals - med) > thr
-        if not np.any(is_out): continue
-        for i in range(n):
-            if not is_out[i]: continue
-            lv = next((vals[j] for j in range(i-1, -1, -1) if not is_out[j]), None)
-            rv = next((vals[j] for j in range(i+1, n) if not is_out[j]), None)
-            if lv is not None and rv is not None: nv = (lv + rv) / 2
-            elif lv is not None: nv = lv
-            elif rv is not None: nv = rv
-            else: continue
-            old = vals[i]; vals[i] = nv; fixed[i][key] = float(nv); n_fixed += 1
-            print(f"      [Correction] {label_name} {key}[{i}]: {old:.6f} → {nv:.6f}")
-    return fixed, n_fixed
-
-
-# =============================================================================
-# Main Pipeline (supports 3/4 FOV, angle/scale toggles)
-# =============================================================================
-class AlignmentPipeline:
+def interactive_detect_fov(get_frame, n_frames, h, w, fov_name, init_cfg, allow_back):
     """
-    General N-FOV alignment pipeline (N=3 or 4).
-    FOV numbering: FOV1, FOV2 (reference), FOV3 [, FOV4]
-    Reference index ref_idx = 1 (FOV2), others are moving FOVs.
+    get_frame(idx) -> photon-domain 2-D float array of that FOV frame.
+    Returns (action, cfg) where action in {'next','back','cancel'} and
+    cfg = dict(box_size, min_distance, threshold, roi_size, region).
     """
+    cfg = dict(box_size=7, min_distance=3, threshold=500.0, roi_size=11, region=None)
+    cfg.update({k: v for k, v in (init_cfg or {}).items() if v is not None})
+    state = {"action": None, "region": cfg["region"]}
 
-    REF_IDX = 1  # FOV2 is the reference
+    f0 = get_frame(0)
+    max_thresh = max(np.std(f0) * 50, 5000)
 
-    def __init__(self, params):
-        self.ch = params['ch']
-        self.w, self.h = params['w'], params['h']
-        self.batch_size = params['batch_size']
-        self.crop_size = params['crop_size']
-        self.fov_centers = params['fov_centers']
-        self.num_fovs = params.get('num_fovs', len(self.fov_centers))
-        self.spot_threshold_pct = params.get('spot_threshold_pct', 50)
-        self.align_every = params.get('align_every', self.batch_size)
-        self.outlier_threshold = params.get('outlier_threshold', 3.0)
-        self.transform_mode = params.get('transform_mode', 'spline_warp')
-        self.enable_angle = params.get('enable_angle', True)
-        self.enable_scale = params.get('enable_scale', True)
-        self.dat_file = self.output_dir = self.save_options = None
-        self.engine = RobustAlignmentEngine(
-            self.spot_threshold_pct,
-            enable_angle=self.enable_angle,
-            enable_scale=self.enable_scale)
+    fig, (ax_img, ax_zoom) = plt.subplots(1, 2, figsize=(14 * _SSCALE, 7 * _SSCALE))
+    plt.subplots_adjust(bottom=0.46, top=0.93)
+    fig.suptitle(f"{fov_name} — spot detection   (draw a background region to subtract)",
+                 fontsize=12, fontweight='bold')
 
-        # moving FOV indices (all except ref)
-        self.mov_indices = [i for i in range(self.num_fovs) if i != self.REF_IDX]
+    def _disp(fi):
+        frame = get_frame(fi).astype(np.float64)
+        if state["region"] is not None:
+            x0, y0, x1, y1 = state["region"]
+            m = frame[y0:y1 + 1, x0:x1 + 1].mean()
+            frame = np.maximum(frame - m, 0.0)
+        return frame
 
-        # sample params per moving FOV: {mov_idx: [param_dict, ...]}
-        self.sample_params = {i: [] for i in self.mov_indices}
-        self.sample_methods = {i: [] for i in self.mov_indices}
-        self.scf = []  # center frames (shared across all FOVs)
+    im = ax_img.imshow(_disp(0), cmap="gray", interpolation="nearest",
+                       vmin=np.percentile(f0, 1), vmax=np.percentile(f0, 99.5))
+    ax_zoom.set_title("Zoom (right-click a spot)")
 
-        # results (filled during spline align)
-        self.result_fovs = {}  # {fov_idx: ndarray}
+    ax_box = plt.axes([0.10, 0.38, 0.55, 0.022]); ax_md = plt.axes([0.10, 0.335, 0.55, 0.022])
+    ax_thr = plt.axes([0.10, 0.29, 0.55, 0.022]); ax_frm = plt.axes([0.10, 0.245, 0.55, 0.022])
+    ax_roi = plt.axes([0.10, 0.20, 0.55, 0.022])
+    s_box = Slider(ax_box, "Box Size", 3, 21, valinit=cfg["box_size"], valfmt='%0.0f')
+    s_md = Slider(ax_md, "Min Distance", 1, 15, valinit=cfg["min_distance"], valfmt='%0.0f')
+    s_thr = Slider(ax_thr, "Threshold", 0, max_thresh, valinit=cfg["threshold"])
+    s_frm = Slider(ax_frm, "Frame", 0, max(n_frames - 1, 1), valinit=0, valfmt='%0.0f')
+    s_roi = Slider(ax_roi, "ROI Size", 5, 31, valinit=cfg["roi_size"], valfmt='%0.0f')
 
-    def _fov_name(self, idx):
-        """FOV display name."""
-        suffix = " (ref)" if idx == self.REF_IDX else ""
-        return f"FOV{idx+1}{suffix}"
+    ax_next = plt.axes([0.78, 0.36, 0.14, 0.055]); btn_next = Button(ax_next, "Confirm / Next")
+    ax_back = plt.axes([0.78, 0.29, 0.14, 0.055]); btn_back = Button(ax_back, "◄ Back")
+    ax_clr = plt.axes([0.78, 0.22, 0.14, 0.055]); btn_clr = Button(ax_clr, "Clear Region")
+    ax_can = plt.axes([0.78, 0.15, 0.14, 0.055]); btn_can = Button(ax_can, "Cancel")
+    if not allow_back:
+        btn_back.ax.set_visible(False)
 
-    def run(self):
-        print("=" * 60)
-        print(f"  Multi-FOV Alignment v4 — {TRANSFORM_MODES[self.transform_mode]}")
-        print(f"  Number of FOVs: {self.num_fovs}  Reference: FOV{self.REF_IDX+1}")
-        angle_str = "ON" if self.enable_angle else "OFF (fixed 0)"
-        scale_str = "ON" if self.enable_scale else "OFF (fixed 1)"
-        print(f"  Rotation: {angle_str}  Scale: {scale_str}")
-        print("=" * 60)
-        if not self._select_file(): return
-        if not self._select_output(): return
-        self._interactive_fov()
-        self._compute_params()
-        self._fix_outliers()
-        if not self._save_dialog(): return
-        self._batch_align()
-        self._spline_align()
-        self._save_combined()
-        self._verify()
-        print("\n" + "=" * 60 + "\n  Done!\n" + "=" * 60)
+    count_txt = fig.text(0.78, 0.43, "Spots: 0", fontsize=11, fontweight='bold')
+    reg_txt = fig.text(0.10, 0.14, "Region: (none — LEFT-drag to select, RIGHT-click to zoom)",
+                       fontsize=9, color='darkred')
+    rects = []; region_patch = [None]
 
-    def _select_file(self):
-        root = tk.Tk(); root.withdraw()
-        self.dat_file = filedialog.askopenfilename(title="Select .dat file",
-                            filetypes=[("DAT","*.dat"),("All","*.*")])
-        root.destroy()
-        if not self.dat_file: return False
-        print(f"  File: {self.dat_file}")
-        fs = os.path.getsize(self.dat_file)
-        exp = self.ch * self.h * self.w * 2
+    def _readcfg():
+        bs = int(round(s_box.val));  bs += (bs % 2 == 0)
+        rs = int(round(s_roi.val));  rs += (rs % 2 == 0)
+        cfg.update(box_size=bs, min_distance=max(1, int(round(s_md.val))),
+                   threshold=float(s_thr.val), roi_size=rs)
+        return int(round(s_frm.val))
+
+    def _update(_=None):
+        fi = _readcfg()
+        frame = _disp(fi)
+        im.set_data(frame)
+        im.set_clim(np.percentile(frame, 1), np.percentile(frame, 99.5))
+        for r in rects:
+            try: r.remove()
+            except Exception: pass
+        rects.clear()
+        coords = detect_spots_single_frame(frame, cfg["box_size"], cfg["threshold"],
+                                           min_distance=cfg["min_distance"])
+        hr = cfg["roi_size"] // 2
+        for cx, cy in coords:
+            rect = Rectangle((cx - hr, cy - hr), cfg["roi_size"], cfg["roi_size"],
+                             lw=1, edgecolor="lime", facecolor="none")
+            ax_img.add_patch(rect); rects.append(rect)
+        count_txt.set_text(f"Spots: {len(coords)}   (frame {fi})")
+        fig.canvas.draw_idle()
+
+    for s in (s_box, s_md, s_thr, s_frm, s_roi):
+        s.on_changed(_update)
+
+    def _on_select(ec, er):
+        if None in (ec.xdata, er.xdata, ec.ydata, er.ydata):
+            return
+        reg = _normalize_region((ec.xdata, ec.ydata, er.xdata, er.ydata), h, w)
+        if reg is None:
+            return
+        state["region"] = reg
+        if region_patch[0] is not None:
+            try: region_patch[0].remove()
+            except Exception: pass
+        x0, y0, x1, y1 = reg
+        patch = Rectangle((x0, y0), x1 - x0 + 1, y1 - y0 + 1, lw=1.5,
+                          edgecolor="cyan", facecolor="none", linestyle="--")
+        ax_img.add_patch(patch); region_patch[0] = patch
+        reg_txt.set_text(f"Region: ({x0},{y0})->({x1},{y1})  subtracting per-frame mean")
+        _update()
+
+    try:
+        selector = RectangleSelector(ax_img, _on_select, useblit=True, button=[1],
+                                     minspanx=2, minspany=2, spancoords='pixels',
+                                     interactive=True,
+                                     props=dict(facecolor='cyan', edgecolor='cyan',
+                                                alpha=0.15, linestyle='--'))
+    except TypeError:
+        selector = RectangleSelector(ax_img, _on_select, drawtype='box', useblit=True,
+                                     button=[1], minspanx=2, minspany=2,
+                                     spancoords='pixels', interactive=True)
+
+    def _on_click(event):
+        if event.inaxes == ax_img and event.button == 3 and event.xdata is not None:
+            hr = cfg["roi_size"] // 2
+            cx, cy = int(round(event.xdata)), int(round(event.ydata))
+            frame = _disp(int(round(s_frm.val)))
+            roi = frame[max(cy - hr, 0):cy + hr + 1, max(cx - hr, 0):cx + hr + 1]
+            ax_zoom.clear(); ax_zoom.imshow(roi, cmap="hot", interpolation="nearest")
+            ax_zoom.set_title(f"Zoom @ ({cx},{cy})"); fig.canvas.draw_idle()
+    fig.canvas.mpl_connect("button_release_event", _on_click)
+
+    def _finish(action):
+        _readcfg(); cfg["region"] = state["region"]
+        state["action"] = action; plt.close(fig)
+
+    btn_next.on_clicked(lambda e: _finish('next'))
+    btn_back.on_clicked(lambda e: _finish('back'))
+    btn_can.on_clicked(lambda e: _finish('cancel'))
+
+    def _clear(_e):
+        state["region"] = None
+        if region_patch[0] is not None:
+            try: region_patch[0].remove()
+            except Exception: pass
+            region_patch[0] = None
+        reg_txt.set_text("Region: (none)")
+        _update()
+    btn_clr.on_clicked(_clear)
+
+    _update()
+    plt.show(block=True)
+    if state["action"] is None:
+        state["action"] = 'cancel'
+    return state["action"], dict(cfg)
+
+
+# =============================================================================
+# Main pipeline
+# =============================================================================
+class GMMAlignPipeline:
+    def __init__(self, p):
+        self.p = p
+        self.ch = p['ch']; self.w = p['w']; self.h = p['h']
+        self.batch = p['batch_size']; self.crop = p['crop_size']
+        self.every = p['align_every']; self.num_fovs = p['num_fovs']
+        self.centers = p['fov_centers']
+        self.mov_indices = [i for i in range(self.num_fovs) if i != REF_IDX]
+        self.dat = None; self.outdir = None
+        self.crop_regions = None  # [(ys,ye,xs,xe), ...] per FOV
+        self.clouds = {}         # {fov_idx: dict(frame,x,y,sx,sy)}
+        self.det_cfg = {}        # {fov_idx: cfg}
+        self.gfit = None; self.gmm = None
+
+    # ---- I/O ----
+    def _select(self):
+        r = tk.Tk(); r.withdraw()
+        self.dat = filedialog.askopenfilename(title="Select .dat file",
+                                              filetypes=[("DAT", "*.dat"), ("All", "*.*")])
+        if not self.dat:
+            r.destroy(); return False
+        self.outdir = filedialog.askdirectory(title="Output directory",
+                                              initialdir=os.path.dirname(self.dat))
+        r.destroy()
+        if not self.outdir:
+            return False
+        os.makedirs(self.outdir, exist_ok=True)
+        fs = os.path.getsize(self.dat); exp = self.ch * self.h * self.w * 2
         if fs < exp:
             self.ch = fs // (self.h * self.w * 2)
-            print(f"  [Warning] Actual frames: {self.ch}")
+            print(f"  [warn] actual frames = {self.ch}")
+        print(f"  file: {self.dat}\n  out : {self.outdir}\n  frames: {self.ch}")
         return True
 
-    def _select_output(self):
-        root = tk.Tk(); root.withdraw()
-        self.output_dir = filedialog.askdirectory(title="Save Directory",
-                            initialdir=os.path.dirname(self.dat_file))
-        root.destroy()
-        if not self.output_dir: return False
-        os.makedirs(self.output_dir, exist_ok=True)
-        print(f"  Directory: {self.output_dir}")
+    def _load_dlls(self):
+        # DLLs are loaded automatically from the GPU_fit folder next to this
+        # script (falling back to the script dir / cwd). No manual file dialog.
+        gpu_dir = os.path.join(_HERE, "GPU_fit")
+        gp = _find_dll("silm_gauss_fit.dll")
+        mp = _find_dll("gmm_align.dll")
+        print(f"  [dll]   looking in: {gpu_dir}")
+        try:
+            self.gfit = GaussFitDLL(gp) if gp else None
+            print(f"  [gauss] {gp}" if gp else "  [gauss] MISSING")
+        except Exception as e:
+            self.gfit = None; print(f"  [gauss] load failed: {e}")
+        try:
+            self.gmm = GMMAlignDLL(mp) if mp else None
+            print(f"  [gmm]   {mp}" if mp else "  [gmm]   MISSING -> CPU fallback")
+        except Exception as e:
+            self.gmm = None; print(f"  [gmm]   load failed ({e}) -> CPU fallback")
+        if self.gfit is None:
+            r = tk.Tk(); r.withdraw()
+            messagebox.showerror(
+                "DLL not found",
+                "silm_gauss_fit.dll is required for spot fitting but was not found.\n\n"
+                f"Place all DLLs (silm_gauss_fit.dll, gmm_align.dll, ...) in:\n{gpu_dir}")
+            r.destroy()
+            return False
         return True
 
     def _interactive_fov(self):
-        sel = InteractiveFOVSelector(self.dat_file, self.w, self.h,
-                                     self.fov_centers, self.crop_size)
+        sel = InteractiveFOVSelector(self.dat, self.w, self.h, self.centers, self.crop)
         centers, radius = sel.run()
-        self.fov_centers = [(int(c[0]), int(c[1])) for c in centers]
-        nc = radius * 2
-        if nc != self.crop_size:
-            print(f"  Crop size: {self.crop_size} → {nc}")
-            self.crop_size = nc
+        self.centers = [(int(c[0]), int(c[1])) for c in centers]
+        self.crop = radius * 2
+        self.crop_regions = compute_crop_regions(self.centers, self.crop, self.h, self.w)
+        print(f"  centers: {self.centers}  crop: {self.crop}")
 
-    def _save_dialog(self):
-        d = SaveOptionsDialog(num_fovs=self.num_fovs)
-        if d.result is None: return False
-        self.save_options = d.result
+    # ---- on-demand disk reads (no full-stack caching) ----
+    def _read_block(self, fh, s0, act):
+        """Read `act` raw frames starting at s0 -> (act, h, w) uint16."""
+        fsz = self.h * self.w
+        fh.seek(s0 * fsz * 2)
+        return np.fromfile(fh, np.uint16, act * fsz).reshape(act, self.h, self.w)
+
+    def _crop_uint16(self, fov_idx, fi):
+        """Read a single frame from disk and crop the given FOV -> uint16 (cs,cs)."""
+        fsz = self.h * self.w
+        with open(self.dat, "rb") as fh:
+            fh.seek(fi * fsz * 2)
+            frame = np.fromfile(fh, np.uint16, fsz).reshape(self.h, self.w)
+        ys, ye, xs, xe = self.crop_regions[fov_idx]
+        return frame[ys:ye, xs:xe]
+
+    def _photon_frame(self, fov_idx, fi):
+        raw = self._crop_uint16(fov_idx, fi).astype(np.float32)
+        return convert_to_photons(raw, self.p['sensitivity'], self.p['baseline'],
+                                  self.p['em_gain'], self.p['qe'], clip_negative=True)
+
+    def _photons_block(self, block, fov_idx):
+        """Vectorised photon conversion of a whole cropped block -> (act,cs,cs)."""
+        ys, ye, xs, xe = self.crop_regions[fov_idx]
+        crop = block[:, ys:ye, xs:xe].astype(np.float32)
+        return convert_to_photons(crop, self.p['sensitivity'], self.p['baseline'],
+                                  self.p['em_gain'], self.p['qe'], clip_negative=True)
+
+    # ---- Detection (per FOV, with back/next) ----
+    def _detect(self):
+        print("\n[Detection] per-FOV, use Back/Next to redo a previous FOV")
+        names = [f"FOV{i+1}" + (" (ref)" if i == REF_IDX else "") for i in range(self.num_fovs)]
+        i = 0
+        while i < self.num_fovs:
+            fov = i
+            get_frame = lambda fi, fov=fov: self._photon_frame(fov, fi)
+            action, cfg = interactive_detect_fov(
+                get_frame, self.ch, self.crop, self.crop, names[fov],
+                self.det_cfg.get(fov), allow_back=(i > 0))
+            if action == 'cancel':
+                return False
+            self.det_cfg[fov] = cfg
+            i = i - 1 if action == 'back' else i + 1
         return True
 
-    # ----- Compute Alignment Parameters -----
-    def _compute_params(self):
-        angle_str = "ON" if self.enable_angle else "OFF"
-        scale_str = "ON" if self.enable_scale else "OFF"
-        print(f"\n[Computing Alignment Parameters] every {self.align_every} frames, mode={self.transform_mode}, "
-              f"{self.num_fovs} FOV, angle={angle_str}, scale={scale_str}")
-        cr = compute_crop_regions(self.fov_centers, self.crop_size, self.h, self.w)
-        starts = list(range(0, self.ch, self.align_every))
-        fsz = self.h * self.w
-        for si, s0 in enumerate(starts):
-            s1 = min(s0 + self.align_every, self.ch)
-            act = s1 - s0; ctr = s0 + act // 2
-            print(f"\n  ━━ Sample {si+1}/{len(starts)} (frames {s0}-{s1-1}, center={ctr}) ━━")
-            with open(self.dat_file, "rb") as f:
-                f.seek(s0 * self.h * self.w * 2)
-                bd = np.fromfile(f, dtype=np.uint16, count=act*fsz).reshape(act, self.h, self.w)
-            # crop each FOV
-            crops = [bd[:, ys:ye, xs:xe] for ys, ye, xs, xe in cr]
-            means = [np.mean(c, axis=0).astype(np.float32) for c in crops]
-            ref_mean = means[self.REF_IDX]
+    def _fit_clouds(self):
+        print("\n[Detect + Fit] single pass over .dat (crop like project) -> batched GPU fit")
+        smin, smax = self.p['sigma_min'], self.p['sigma_max']
+        fit_chunk = int(self.p.get('fit_chunk', 200000))   # spots per GPU call
+        cs = self.crop
 
-            self.scf.append(ctr)
-            for mi in self.mov_indices:
-                print(f"    [{self._fov_name(mi)}→{self._fov_name(self.REF_IDX)}]")
-                _, p, mt = self.engine.align(ref_mean, means[mi])
-                print(f"      tx={p['tx']:.3f} ty={p['ty']:.3f} "
-                      f"ang={np.degrees(p['angle']):.4f}° sc={p['scale']:.6f} [{mt}]")
-                self.sample_params[mi].append(p)
-                self.sample_methods[mi].append(mt)
-            del bd, crops
+        # per-FOV output accumulators and rolling ROI buffers
+        out = {i: dict(frame=[], x=[], y=[], sx=[], sy=[]) for i in range(self.num_fovs)}
+        buf = {i: dict(rois=[], fr=[], cx=[], cy=[], n=0) for i in range(self.num_fovs)}
 
-    def _fix_outliers(self):
-        print(f"\n[Outlier correction] σ={self.outlier_threshold}")
-        if self.outlier_threshold <= 0: return print("  Disabled")
-        if len(self.scf) < 3: return print("  Fewer than 3 points")
-        total_fixed = 0
-        for mi in self.mov_indices:
-            self.sample_params[mi], nf = fix_outlier_params(
-                self.sample_params[mi], self.outlier_threshold, self._fov_name(mi))
-            total_fixed += nf
-        print(f"  Total corrections: {total_fixed}" if total_fixed > 0 else "  No outliers")
+        def _flush(i):
+            b = buf[i]
+            if b['n'] == 0:
+                return
+            rois = np.concatenate(b['rois'], axis=0)
+            fr = np.concatenate(b['fr']); cx = np.concatenate(b['cx']); cy = np.concatenate(b['cy'])
+            rs = self.det_cfg[i]['roi_size']; half = rs // 2
+            r = self.gfit.fit(rois, psf_sigma=self.p['psf_sigma'], iterations=self.p['fit_iters'])
+            gx = cx - half + r['x']; gy = cy - half + r['y']
+            sx = r['sigma_x']; sy = r['sigma_y']
+            ok = ((sx >= smin) & (sx <= smax) & (sy >= smin) & (sy <= smax) &
+                  (r['x'] > 0.5) & (r['x'] < rs - 1.5) &
+                  (r['y'] > 0.5) & (r['y'] < rs - 1.5) &
+                  (gx >= 0) & (gx < cs) & (gy >= 0) & (gy < cs))
+            out[i]['frame'].append(fr[ok]); out[i]['x'].append(gx[ok]); out[i]['y'].append(gy[ok])
+            out[i]['sx'].append(sx[ok]); out[i]['sy'].append(sy[ok])
+            buf[i] = dict(rois=[], fr=[], cx=[], cy=[], n=0)
 
-    # ----- Batch alignment -----
-    def _batch_align(self):
-        if not self.save_options.get('save_batch_aligned'):
-            return print("\n[Batch alignment] Skip")
-        print(f"\n[Batch alignment] {self.transform_mode}")
-        cr = compute_crop_regions(self.fov_centers, self.crop_size, self.h, self.w)
-        starts = list(range(0, self.ch, self.align_every))
-        fsz = self.h * self.w; cs = self.crop_size
-
-        # accumulators: {fov_idx: [batch_array, ...]}
-        accum = {i: [] for i in range(self.num_fovs)}
-        for si, s0 in enumerate(starts):
-            s1 = min(s0 + self.align_every, self.ch); act = s1 - s0
-            with open(self.dat_file, "rb") as f:
-                f.seek(s0 * self.h * self.w * 2)
-                bd = np.fromfile(f, dtype=np.uint16, count=act*fsz).reshape(act, self.h, self.w)
-            stk = [bd[:, ys:ye, xs:xe].copy() for ys, ye, xs, xe in cr]
-            del bd
-
-            for fi_idx in range(self.num_fovs):
-                if fi_idx == self.REF_IDX:
-                    accum[fi_idx].append(stk[fi_idx])
-                else:
-                    out = np.zeros_like(stk[fi_idx])
-                    for fi in range(act):
-                        out[fi], _ = apply_transform_by_mode(
-                            stk[fi_idx][fi], self.sample_params[fi_idx][si],
-                            self.transform_mode, (cs, cs))
-                    accum[fi_idx].append(out)
-            print(f"  {min(s1, self.ch)}/{self.ch}", end='\r')
-        print()
-        bt = self.save_options.get('tif_format', 'tif') == 'bigtiff'
-        for fi_idx in range(self.num_fovs):
-            data = np.concatenate(accum[fi_idx])
-            p = os.path.join(self.output_dir, f"FOV{fi_idx+1}_batch_aligned.tif")
-            tifffile.imwrite(p, data, photometric='minisblack', bigtiff=bt)
-            print(f"  {p} {data.shape}")
-
-    # ----- Spline Per-Frame -----
-    def _spline_align(self):
-        need = (self.save_options.get('save_spline_aligned') or
-                self.save_options.get('save_verify_plots') or
-                self.save_options.get('save_combined'))
-        if not need: return print("\n[Spline per-frame] Skip")
-        print(f"\n[Spline per-frame] {self.transform_mode}")
-        nodes = np.array(self.scf, dtype=np.float64)
-        frames = np.arange(self.ch, dtype=np.float64)
-
-        # Build per-frame params for each moving FOV
-        fov_fp = {}  # {mov_idx: [param_dict_per_frame]}
-        for mi in self.mov_indices:
-            bp = self.sample_params[mi]
-            if len(bp) < 2:
-                fov_fp[mi] = [bp[0].copy()] * self.ch
-            else:
-                arrs = {k: np.array([p[k] for p in bp]) for k in ['tx','ty','angle','scale']}
-                bc = 'clamped' if len(nodes) >= 3 else 'natural'
-                spl = {k: CubicSpline(nodes, v, bc_type=bc) for k, v in arrs.items()}
-                fov_fp[mi] = [{k: float(spl[k](f)) for k in ['tx','ty','angle','scale']}
-                              for f in frames]
-                print(f"  FOV{mi+1}: Spline {len(nodes)} nodes")
-
-        if self.save_options.get('save_spline_plot'):
-            self._plot_spline(nodes, frames, fov_fp)
-        if self.save_options.get('save_params_csv'):
-            self._save_csv(fov_fp, 'align_params.csv')
-
-        cr = compute_crop_regions(self.fov_centers, self.crop_size, self.h, self.w)
-        cs = self.crop_size; fsz = self.h * self.w; pbs = min(self.batch_size, 200)
-
-        # Allocate result arrays
-        results = {i: np.zeros((self.ch, cs, cs), dtype=np.uint16) for i in range(self.num_fovs)}
-        residuals = {mi: [None] * self.ch for mi in self.mov_indices}
-
-        for s0 in range(0, self.ch, pbs):
-            s1 = min(s0 + pbs, self.ch); act = s1 - s0
-            with open(self.dat_file, "rb") as f:
-                f.seek(s0 * self.h * self.w * 2)
-                bd = np.fromfile(f, dtype=np.uint16, count=act*fsz).reshape(act, self.h, self.w)
-            for li in range(act):
-                gi = s0 + li
-                for fi_idx in range(self.num_fovs):
-                    ys, ye, xs, xe = cr[fi_idx]
-                    crop = bd[li, ys:ye, xs:xe]
-                    if fi_idx == self.REF_IDX:
-                        results[fi_idx][gi] = crop
-                    else:
-                        results[fi_idx][gi], res = apply_transform_by_mode(
-                            crop, fov_fp[fi_idx][gi], self.transform_mode, (cs, cs))
-                        residuals[fi_idx][gi] = res
-            print(f"  {min(s1, self.ch)}/{self.ch}", end='\r')
-            del bd
-        print()
-
-        if self.save_options.get('save_residual_csv'):
-            self._save_residual_csv(residuals)
-
-        if self.save_options.get('save_spline_aligned'):
-            bt = self.save_options.get('tif_format', 'tif') == 'bigtiff'
-            for fi_idx in range(self.num_fovs):
-                nm = f"FOV{fi_idx+1}_spline_align"
-                p = os.path.join(self.output_dir, f"{nm}.tif")
-                tifffile.imwrite(p, results[fi_idx], photometric='minisblack', bigtiff=bt)
-                print(f"  {p} {results[fi_idx].shape}")
-
-        self.result_fovs = results
-
-    # ----- ★ Combined overlay -----
-    def _save_combined(self):
-        if not self.save_options.get('save_combined'):
-            return print("\n[Combined overlay] Skip")
-        if not self.result_fovs:
-            return print("\n[Combined overlay] No alignment results, skipping")
-        print(f"\n[Combined overlay] {self.num_fovs} FOV pixel sum")
-
-        cs = self.crop_size
-        # Use uint32 accumulation to avoid overflow, clip to uint16
-        combined = np.zeros((self.ch, cs, cs), dtype=np.uint32)
-        for fi_idx in range(self.num_fovs):
-            combined += self.result_fovs[fi_idx].astype(np.uint32)
-
-        # Clip: if sum exceeds uint16 range, provide two output formats
-        max_val = combined.max()
-        print(f"  Combined value range: [0, {max_val}]")
-
-        bt = self.save_options.get('tif_format', 'tif') == 'bigtiff'
-
-        if max_val <= 65535:
-            # Save directly as uint16
-            out = combined.astype(np.uint16)
-            p = os.path.join(self.output_dir, 'combined_sum.tif')
-            tifffile.imwrite(p, out, photometric='minisblack', bigtiff=bt)
-            print(f"  {p} {out.shape} (uint16)")
-        else:
-            # Save uint32 raw sum
-            p32 = os.path.join(self.output_dir, 'combined_sum_uint32.tif')
-            tifffile.imwrite(p32, combined, photometric='minisblack', bigtiff=bt)
-            print(f"  {p32} {combined.shape} (uint32, lossless sum)")
-
-            # Also save normalized uint16 version (for preview)
-            norm = (combined.astype(np.float64) / max_val * 65535).astype(np.uint16)
-            p16 = os.path.join(self.output_dir, 'combined_sum_norm16.tif')
-            tifffile.imwrite(p16, norm, photometric='minisblack', bigtiff=bt)
-            print(f"  {p16} {norm.shape} (uint16 normalized preview)")
-
-    def _plot_spline(self, nodes, frames, fov_fp):
-        n_mov = len(self.mov_indices)
-        fig, axes = plt.subplots(n_mov, 4, figsize=(18 * _SSCALE, 4 * n_mov * _SSCALE))
-        if n_mov == 1:
-            axes = axes.reshape(1, -1)
-        angle_str = "ON" if self.enable_angle else "OFF"
-        scale_str = "ON" if self.enable_scale else "OFF"
-        fig.suptitle(f'Spline Parameters [{self.transform_mode}] ({self.num_fovs} FOV) '
-                     f'angle={angle_str} scale={scale_str}', fontsize=14)
-
-        colors = ['blue', 'green', 'orange', 'purple']
-        for row, mi in enumerate(self.mov_indices):
-            bp = self.sample_params[mi]
-            fl = f"FOV{mi+1}→FOV{self.REF_IDX+1}"
-            clr = colors[row % len(colors)]
-            for col, (pn, pl) in enumerate(zip(['tx','ty','angle','scale'],
-                                                ['tx(px)','ty(px)','angle(°)','scale'])):
-                ax = axes[row, col]
-                nv = np.array([p[pn] for p in bp])
-                fv = np.array([p[pn] for p in fov_fp[mi]])
-                if pn == 'angle': nv, fv = np.degrees(nv), np.degrees(fv)
-                ax.plot(frames, fv, '-', color=clr, lw=0.8, alpha=0.7, label='Spline')
-                ax.plot(nodes, nv, 'ro', ms=5, label=' nodes')
-                ax.set_xlabel('Frame'); ax.set_ylabel(pl); ax.set_title(f'{fl} {pl}')
-                ax.legend(fontsize=7); ax.grid(True, alpha=0.3)
-        plt.tight_layout()
-        p = os.path.join(self.output_dir, 'spline_params.png')
-        plt.savefig(p, dpi=150); plt.close(); print(f"  Curve: {p}")
-
-    def _save_csv(self, fov_fp, fname):
-        p = os.path.join(self.output_dir, fname)
-        with open(p, 'w') as f:
-            # header
-            cols = ["frame"]
-            for mi in self.mov_indices:
-                prefix = f"fov{mi+1}"
-                cols += [f"{prefix}_tx", f"{prefix}_ty",
-                         f"{prefix}_angle_deg", f"{prefix}_scale"]
-            f.write(",".join(cols) + "\n")
-            for i in range(self.ch):
-                row = [str(i)]
-                for mi in self.mov_indices:
-                    pi = fov_fp[mi][i]
-                    row += [f"{pi['tx']:.6f}", f"{pi['ty']:.6f}",
-                            f"{np.degrees(pi['angle']):.6f}", f"{pi['scale']:.8f}"]
-                f.write(",".join(row) + "\n")
-        print(f"  Params: {p}")
-
-    def _save_residual_csv(self, residuals):
-        p = os.path.join(self.output_dir, 'residual_params.csv')
-        with open(p, 'w') as f:
-            f.write(f"# Residual parameters (mode: {self.transform_mode})\n")
-            cols = ["frame"]
-            for mi in self.mov_indices:
-                prefix = f"fov{mi+1}_res"
-                cols += [f"{prefix}_tx", f"{prefix}_ty",
-                         f"{prefix}_angle_deg", f"{prefix}_scale"]
-            f.write(",".join(cols) + "\n")
-            for i in range(self.ch):
-                row = [str(i)]
-                for mi in self.mov_indices:
-                    a = residuals[mi][i] or {'tx':0,'ty':0,'angle':0,'scale':1}
-                    row += [f"{a['tx']:.6f}", f"{a['ty']:.6f}",
-                            f"{np.degrees(a['angle']):.6f}", f"{a['scale']:.8f}"]
-                f.write(",".join(row) + "\n")
-        print(f"  Residuals: {p}")
-
-    # ----- Verification -----
-    def _verify(self):
-        if not self.save_options.get('save_verify_plots'):
-            return print("\n[Verification] Skip")
-        if not self.result_fovs:
-            return print("\n[Verification] No results")
-        print(f"\n[Verification]")
-        rf = random.randint(0, self.ch - 1); print(f"  Frame: {rf}")
-        with open(self.dat_file, "rb") as f:
-            f.seek(rf * self.h * self.w * 2)
-            orig = np.fromfile(f, dtype=np.uint16, count=self.h*self.w).reshape(self.h, self.w)
-        cr = compute_crop_regions(self.fov_centers, self.crop_size, self.h, self.w)
-        orig_fovs = [orig[ys:ye, xs:xe] for ys, ye, xs, xe in cr]
-        al = [self.result_fovs[i][rf] for i in range(self.num_fovs)]
-
-        # per-FOV comparison
+        with open(self.dat, "rb") as fh:
+            for s0 in range(0, self.ch, self.batch):
+                s1 = min(s0 + self.batch, self.ch); act = s1 - s0
+                block = self._read_block(fh, s0, act)
+                print(f"  frames {s1}/{self.ch}", end='\r')
+                for i in range(self.num_fovs):
+                    cfg = self.det_cfg[i]
+                    bs, thr, md = cfg['box_size'], cfg['threshold'], cfg['min_distance']
+                    rs = cfg['roi_size']; half = rs // 2; region = cfg['region']
+                    ph = self._photons_block(block, i)   # (act,cs,cs) vectorised
+                    if region is not None:
+                        x0, y0, x1, y1 = region
+                        means = ph[:, y0:y1 + 1, x0:x1 + 1].mean(axis=(1, 2))
+                        ph = np.maximum(ph - means[:, None, None], 0.0)
+                    for li in range(act):
+                        fi = s0 + li
+                        frame = ph[li]
+                        coords = detect_spots_single_frame(frame, bs, thr, min_distance=md)
+                        if len(coords) == 0:
+                            continue
+                        nrois = np.zeros((len(coords), rs, rs), np.float32)
+                        for k, (cx, cy) in enumerate(coords):
+                            ix, iy = int(round(cx)), int(round(cy))
+                            sy0, sy1 = max(iy - half, 0), min(iy + half + 1, cs)
+                            sx0, sx1 = max(ix - half, 0), min(ix + half + 1, cs)
+                            dy0 = sy0 - (iy - half); dx0 = sx0 - (ix - half)
+                            nrois[k, dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = frame[sy0:sy1, sx0:sx1]
+                        b = buf[i]
+                        b['rois'].append(nrois); b['fr'].append(np.full(len(coords), fi, np.int32))
+                        b['cx'].append(coords[:, 0]); b['cy'].append(coords[:, 1]); b['n'] += len(coords)
+                        if b['n'] >= fit_chunk:
+                            _flush(i)
+                del block
         for i in range(self.num_fovs):
-            title = self._fov_name(i)
-            fig, axes = plt.subplots(1, 2, figsize=(10 * _SSCALE, 5 * _SSCALE))
-            fig.suptitle(f'{title} #{rf} [{self.transform_mode}]', fontsize=14)
-            for j, (im, t) in enumerate([(orig_fovs[i], 'Original'),
-                                          (al[i], self.transform_mode)]):
-                v1, v2 = np.percentile(im, 1), np.percentile(im, 99.5)
-                axes[j].imshow(im, cmap='gray', vmin=v1, vmax=v2)
-                axes[j].set_title(t); axes[j].axis('off')
-            plt.tight_layout()
-            sp = os.path.join(self.output_dir, f'verify_FOV{i+1}_frame_{rf}.png')
-            plt.savefig(sp, dpi=150); print(f"  {sp}")
+            _flush(i)
 
-        # overlay (use first 3 channels for RGB, or adapt for 4)
-        fig, ax = plt.subplots(figsize=(8 * _SSCALE, 8 * _SSCALE))
-        chs = []
-        for fov in al:
-            f_ = fov.astype(np.float32)
-            lo, hi = np.percentile(f_, 1), np.percentile(f_, 99.5)
-            if hi - lo < 1: hi = lo + 1
-            chs.append(np.clip((f_ - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8))
+        cat = lambda L: (np.concatenate(L) if L else np.zeros(0, np.float32))
+        for i in range(self.num_fovs):
+            self.clouds[i] = dict(frame=cat(out[i]['frame']).astype(np.int32),
+                                  x=cat(out[i]['x']).astype(np.float32), y=cat(out[i]['y']).astype(np.float32),
+                                  sx=cat(out[i]['sx']).astype(np.float32), sy=cat(out[i]['sy']).astype(np.float32))
+            print(f"  FOV{i+1}: {len(self.clouds[i]['x'])} localisations")
+        np.savez(os.path.join(self.outdir, "point_clouds.npz"),
+                 **{f"fov{i+1}_{k}": self.clouds[i][k]
+                    for i in range(self.num_fovs) for k in ('frame', 'x', 'y', 'sx', 'sy')})
 
-        if self.num_fovs == 3:
-            overlay = np.stack(chs, axis=-1)  # R=FOV1, G=FOV2, B=FOV3
-            label_str = "R=FOV1 G=FOV2 B=FOV3"
-        elif self.num_fovs == 4:
-            # 4 FOV: R=FOV1+FOV4, G=FOV2, B=FOV3
-            r_ch = np.clip(chs[0].astype(np.uint16) + chs[3].astype(np.uint16),
-                           0, 255).astype(np.uint8)
-            overlay = np.stack([r_ch, chs[1], chs[2]], axis=-1)
-            label_str = "R=FOV1+FOV4 G=FOV2 B=FOV3"
-        else:
-            overlay = np.stack(chs[:3], axis=-1)
-            label_str = "R/G/B = first 3 FOVs"
+    # ---- grouping ----
+    def _group_indices(self):
+        starts = list(range(0, self.ch, self.every))
+        self.starts = starts
+        self.centers_frame = [s0 + (min(s0+self.every, self.ch) - s0)//2 for s0 in starts]
+        return starts
 
-        ax.imshow(overlay)
-        ax.set_title(f'Overlay {label_str} #{rf}'); ax.axis('off')
+    def _group_cloud(self, fov_idx, s0, s1):
+        c = self.clouds[fov_idx]
+        m = (c['frame'] >= s0) & (c['frame'] < s1)
+        return c['x'][m], c['y'][m], c['sx'][m], c['sy'][m]
+
+    # ---- registration ----
+    def _register(self):
+        print("\n[GMM registration] per-group, per moving FOV")
+        starts = self._group_indices()
+        G = len(starts)
+        self.group_params = {mi: np.zeros((G, 5), np.float32) for mi in self.mov_indices}
+        for mi in self.mov_indices:
+            ref_groups, mov_groups = [], []
+            for s0 in starts:
+                s1 = min(s0 + self.every, self.ch)
+                rx, ry, rsx, rsy = self._group_cloud(REF_IDX, s0, s1)
+                mx, my, _, _ = self._group_cloud(mi, s0, s1)
+                ref_groups.append((rx, ry, rsx, rsy))
+                mov_groups.append((mx, my))
+            bnd = dict(scale_lo=self.p['scale_lo'], scale_hi=self.p['scale_hi'],
+                       trans_lo=self.p['trans_lo'], trans_hi=self.p['trans_hi'],
+                       angle_lo=np.radians(self.p['angle_lo_deg']),
+                       angle_hi=np.radians(self.p['angle_hi_deg']))
+            if self.gmm is not None:
+                try:
+                    params, _ = self.gmm.align(
+                        ref_groups, mov_groups, n_iters=self.p['gmm_iters'],
+                        enable_angle=self.p['enable_angle'], enable_scale=self.p['enable_scale'],
+                        anneal0=self.p['anneal0'], **bnd)
+                except Exception as e:
+                    print(f"  [gmm] GPU failed ({e}); using CPU fallback for FOV{mi+1}")
+                    params = gmm_align_cpu(ref_groups, mov_groups,
+                                           self.p['enable_angle'], self.p['enable_scale'], **bnd)
+            else:
+                params = gmm_align_cpu(ref_groups, mov_groups,
+                                       self.p['enable_angle'], self.p['enable_scale'], **bnd)
+            self.group_params[mi] = params
+            med = np.median(params, axis=0)
+            print(f"  FOV{mi+1}->FOV{REF_IDX+1}: median dx={med[0]:.2f} dy={med[1]:.2f} "
+                  f"xs={med[2]:.4f} ys={med[3]:.4f} ang={np.degrees(med[4]):.3f} deg")
+        self._fix_outliers()
+        self._save_group_csv()
+
+    def _fix_outliers(self, thr=3.0):
+        for mi in self.mov_indices:
+            P = self.group_params[mi]; n = len(P)
+            if n < 3:
+                continue
+            for c in range(5):
+                v = P[:, c].astype(np.float64)
+                med = np.median(v); mad = np.median(np.abs(v - med)) * 1.4826
+                if mad < 1e-12:
+                    continue
+                out = np.abs(v - med) > thr * mad
+                for k in np.where(out)[0]:
+                    left = next((v[j] for j in range(k-1, -1, -1) if not out[j]), None)
+                    right = next((v[j] for j in range(k+1, n) if not out[j]), None)
+                    if left is not None and right is not None:
+                        v[k] = 0.5*(left+right)
+                    elif left is not None:
+                        v[k] = left
+                    elif right is not None:
+                        v[k] = right
+                P[:, c] = v
+
+    def _save_group_csv(self):
+        path = os.path.join(self.outdir, "group_params.csv")
+        with open(path, "w") as f:
+            cols = ["group", "center_frame"]
+            for mi in self.mov_indices:
+                cols += [f"fov{mi+1}_dx", f"fov{mi+1}_dy", f"fov{mi+1}_angle_deg",
+                         f"fov{mi+1}_x_scale", f"fov{mi+1}_y_scale"]
+            f.write(",".join(cols) + "\n")
+            for gi, cf in enumerate(self.centers_frame):
+                row = [str(gi), str(cf)]
+                for mi in self.mov_indices:
+                    dx, dy, xs, ys, a = self.group_params[mi][gi]
+                    row += [f"{dx:.6f}", f"{dy:.6f}", f"{np.degrees(a):.6f}",
+                            f"{xs:.8f}", f"{ys:.8f}"]
+                f.write(",".join(row) + "\n")
+        print(f"  group params -> {path}")
+
+    # ---- spline to per-frame ----
+    def _spline(self):
+        nodes = np.array(self.centers_frame, np.float64)
+        frames = np.arange(self.ch, dtype=np.float64)
+        self.frame_params = {}
+        for mi in self.mov_indices:
+            P = self.group_params[mi]
+            if len(nodes) < 2:
+                base = P[0] if len(P) else np.array([0, 0, 1, 1, 0], float)
+                fp = np.tile(base, (self.ch, 1))
+            else:
+                bc = 'clamped' if len(nodes) >= 3 else 'natural'
+                fp = np.zeros((self.ch, 5))
+                for c in range(5):
+                    spl = CubicSpline(nodes, P[:, c], bc_type=bc)
+                    fp[:, c] = spl(frames)
+            self.frame_params[mi] = fp
+        self._save_frame_csv()
+        self._plot_params(nodes)
+
+    def _save_frame_csv(self):
+        path = os.path.join(self.outdir, "align_params.csv")
+        with open(path, "w") as f:
+            cols = ["frame"]
+            for mi in self.mov_indices:
+                cols += [f"fov{mi+1}_tx", f"fov{mi+1}_ty", f"fov{mi+1}_angle_deg",
+                         f"fov{mi+1}_x_scale", f"fov{mi+1}_y_scale", f"fov{mi+1}_scale"]
+            f.write(",".join(cols) + "\n")
+            for fr in range(self.ch):
+                row = [str(fr)]
+                for mi in self.mov_indices:
+                    dx, dy, xs, ys, a = self.frame_params[mi][fr]
+                    row += [f"{dx:.6f}", f"{dy:.6f}", f"{np.degrees(a):.6f}",
+                            f"{xs:.8f}", f"{ys:.8f}", f"{np.sqrt(abs(xs*ys)):.8f}"]
+                f.write(",".join(row) + "\n")
+        print(f"  per-frame params -> {path}")
+
+    def _plot_params(self, nodes):
+        nmov = len(self.mov_indices)
+        fig, axes = plt.subplots(nmov, 5, figsize=(20*_SSCALE, 3.2*nmov*_SSCALE), squeeze=False)
+        frames = np.arange(self.ch)
+        titles = ['dx (px)', 'dy (px)', 'x_scale', 'y_scale', 'angle (deg)']
+        for r, mi in enumerate(self.mov_indices):
+            P = self.group_params[mi]; fp = self.frame_params[mi]
+            for c in range(5):
+                ax = axes[r][c]
+                yv = fp[:, c].copy(); nv = P[:, c].copy()
+                if c == 4:
+                    yv = np.degrees(yv); nv = np.degrees(nv)
+                ax.plot(frames, yv, '-', lw=0.8, alpha=0.8, label='spline')
+                ax.plot(nodes, nv, 'ro', ms=4, label='groups')
+                ax.set_title(f"FOV{mi+1}->FOV{REF_IDX+1} {titles[c]}", fontsize=9)
+                ax.grid(alpha=0.3); ax.legend(fontsize=7)
         plt.tight_layout()
-        op = os.path.join(self.output_dir, f'overlay_{rf}.png')
-        plt.savefig(op, dpi=150); print(f"  Overlay: {op}")
+        p = os.path.join(self.outdir, "spline_params.png")
+        plt.savefig(p, dpi=150); plt.close(); print(f"  curves -> {p}")
 
-        # NCC
+    # ---- warp & save ----
+    def _warp_save(self):
+        print("\n[Warp] re-read .dat in batches, Spline warp (exact inverse of docx model)")
+        cs = self.crop; bt = self.p['bigtiff']
+        import random
+        rf = random.randint(0, self.ch - 1)
+        verify_frames = {}
+        comb = np.zeros((self.ch, cs, cs), np.uint32)
+
+        # incremental TIFF writers (bounded memory — no full-stack allocation).
+        # NOTE: frames are written ONE AT A TIME with contiguous=True so that all
+        # batches land in a single TIFF series. Writing a whole batch per
+        # write() call (the previous behaviour) makes tifffile record only the
+        # first batch's shape as the series length, so imread() later truncates
+        # the stack to that first batch (the "only 200 of 30000 frames" bug).
+        writers = {i: tifffile.TiffWriter(
+                        os.path.join(self.outdir, f"FOV{i+1}_spline_align.tif"), bigtiff=bt)
+                   for i in range(self.num_fovs)}
+        bwriters = {}
+        if self.p['save_batch']:
+            bwriters = {i: tifffile.TiffWriter(
+                            os.path.join(self.outdir, f"FOV{i+1}_batch_aligned.tif"), bigtiff=bt)
+                        for i in range(self.num_fovs)}
+
+        with open(self.dat, "rb") as fh:
+            for s0 in range(0, self.ch, self.batch):
+                s1 = min(s0 + self.batch, self.ch); act = s1 - s0
+                block = self._read_block(fh, s0, act)
+                print(f"  frames {s1}/{self.ch}", end='\r')
+                for i in range(self.num_fovs):
+                    ys, ye, xs, xe = self.crop_regions[i]
+                    crop_block = np.ascontiguousarray(block[:, ys:ye, xs:xe])  # uint16 (act,cs,cs)
+                    aligned = np.zeros((act, cs, cs), np.uint16)
+                    baligned = np.zeros((act, cs, cs), np.uint16) if self.p['save_batch'] else None
+                    if i == REF_IDX:
+                        aligned[:] = crop_block
+                        if baligned is not None:
+                            baligned[:] = crop_block
+                    else:
+                        for li in range(act):
+                            fi = s0 + li
+                            dx, dy, sx, sy, a = self.frame_params[i][fi]
+                            aligned[li] = warp_fov_doc(crop_block[li],
+                                dict(dx=dx, dy=dy, x_scale=sx, y_scale=sy, angle=a), order=5)
+                            if baligned is not None:
+                                gi = fi // self.every
+                                gi = min(gi, len(self.group_params[i]) - 1)
+                                dxg, dyg, sxg, syg, ag = self.group_params[i][gi]
+                                baligned[li] = warp_fov_doc(crop_block[li],
+                                    dict(dx=dxg, dy=dyg, x_scale=sxg, y_scale=syg, angle=ag), order=5)
+                    # write frame-by-frame, contiguous -> one clean TIFF series
+                    for li in range(act):
+                        writers[i].write(aligned[li], photometric='minisblack',
+                                         contiguous=True)
+                        if baligned is not None:
+                            bwriters[i].write(baligned[li],
+                                              photometric='minisblack',
+                                              contiguous=True)
+                    comb[s0:s1] += aligned.astype(np.uint32)
+                    if s0 <= rf < s1:
+                        verify_frames[i] = aligned[rf - s0].copy()
+                del block
+        for i in range(self.num_fovs):
+            writers[i].close()
+            if bwriters:
+                bwriters[i].close()
+        print()
+        for i in range(self.num_fovs):
+            print(f"  FOV{i+1}_spline_align.tif  ({self.ch}, {cs}, {cs})")
+
+        # combined sum
+        mx = comb.max()
+        if mx <= 65535:
+            tifffile.imwrite(os.path.join(self.outdir, "combined_sum.tif"),
+                             comb.astype(np.uint16), photometric='minisblack', bigtiff=bt)
+        else:
+            tifffile.imwrite(os.path.join(self.outdir, "combined_sum_uint32.tif"),
+                             comb, photometric='minisblack', bigtiff=bt)
+            norm = (comb.astype(np.float64) / mx * 65535).astype(np.uint16)
+            tifffile.imwrite(os.path.join(self.outdir, "combined_sum_norm16.tif"),
+                             norm, photometric='minisblack', bigtiff=bt)
+        del comb
+        print("  combined_sum saved")
+        self._verify(verify_frames, rf)
+
+    def _verify(self, frames, rf):
+        # ---- one separate figure per FOV (aligned random frame) ----
+        for i in range(self.num_fovs):
+            f_ = frames[i].astype(np.float32)
+            lo, hi = np.percentile(f_, 1), np.percentile(f_, 99.5)
+            if hi - lo < 1:
+                hi = lo + 1
+            tag = f"FOV{i+1}" + (" (ref)" if i == REF_IDX else "")
+            fig = plt.figure(f"{tag} aligned  frame {rf}", figsize=(5 * _SSCALE, 5 * _SSCALE))
+            ax = fig.add_subplot(111)
+            ax.imshow(f_, cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
+            ax.set_title(f"{tag}  aligned  (frame {rf})"); ax.axis('off')
+            fig.tight_layout()
+            fig.savefig(os.path.join(self.outdir, f"verify_FOV{i+1}_frame_{rf}.png"), dpi=150)
+
+        # ---- overlay + NCC (saved) ----
+        chs = []
+        for i in range(self.num_fovs):
+            f_ = frames[i].astype(np.float32)
+            lo, hi = np.percentile(f_, 1), np.percentile(f_, 99.5)
+            if hi - lo < 1:
+                hi = lo + 1
+            chs.append(np.clip((f_ - lo) / (hi - lo) * 255, 0, 255).astype(np.uint8))
+        if self.num_fovs >= 3:
+            overlay = np.stack(chs[:3], -1); label = "R/G/B = FOV1/FOV2/FOV3"
+        else:
+            overlay = np.stack([chs[0], chs[min(1, len(chs)-1)], np.zeros_like(chs[0])], -1)
+            label = "R/G = FOV1/FOV2"
+        figo = plt.figure(f"Overlay frame {rf}", figsize=(6 * _SSCALE, 6 * _SSCALE))
+        axo = figo.add_subplot(111)
+        axo.imshow(overlay); axo.set_title(f"Overlay {label}  frame {rf}"); axo.axis('off')
+        figo.tight_layout()
+        figo.savefig(os.path.join(self.outdir, f"overlay_{rf}.png"), dpi=150)
+        print(f"  verify frame = {rf}  (per-FOV figures + overlay saved)")
         print("  NCC:")
         for i in range(self.num_fovs):
             for j in range(i + 1, self.num_fovs):
-                a = al[i].astype(np.float64); b = al[j].astype(np.float64)
+                a = frames[i].astype(np.float64); b = frames[j].astype(np.float64)
                 an = (a - a.mean()) / (a.std() + 1e-10)
                 bn = (b - b.mean()) / (b.std() + 1e-10)
-                print(f"    FOV{i+1} vs FOV{j+1}: {np.mean(an*bn):.6f}")
-        plt.show()
+                print(f"    FOV{i+1} vs FOV{j+1}: {np.mean(an * bn):.6f}")
+        plt.show()   # show the per-FOV figures on screen
+
+    # ---- run ----
+    def run(self):
+        print("=" * 60)
+        print("  Multi-FOV Alignment — Point-Cloud GMM (alignment.docx)")
+        print("=" * 60)
+        if not self._select():
+            return print("Cancelled.")
+        if not self._load_dlls():
+            return
+        self._interactive_fov()
+        if not self._detect():
+            return print("Cancelled during detection.")
+        self._fit_clouds()
+        self._register()
+        self._spline()
+        self._warp_save()
+        print("\n" + "=" * 60 + "\n  Done!\n" + "=" * 60)
 
 
-# =============================================================================
-# Entry Point
-# =============================================================================
 def main():
-    print("=" * 60)
-    print("  Multi-FOV Alignment v4 (High-Fidelity, 3/4 FOV)")
-    print("=" * 60)
     dlg = ParameterDialog()
-    if dlg.result is None: return print("Cancel。")
-    p = dlg.result
-    print(f"  {p['ch']}Frame {p['w']}x{p['h']}  crop{p['crop_size']}  interval{p['align_every']}")
-    print(f"  ★ Mode: {TRANSFORM_MODES[p['transform_mode']]}")
-    print(f"  ★ FOV count: {p['num_fovs']}")
-    angle_str = "ON" if p['enable_angle'] else "OFF (fixed 0)"
-    scale_str = "ON" if p['enable_scale'] else "OFF (fixed 1)"
-    print(f"  ★ Rotation: {angle_str}  Scale: {scale_str}")
-    print(f"  Outlier: {p['outlier_threshold']}σ  Spots: {p['spot_threshold_pct']}%")
-    for i, (cx, cy) in enumerate(p['fov_centers']):
-        ref_tag = ' (ref)' if i == 1 else ''
-        print(f"  FOV{i+1}{ref_tag}: ({cx},{cy})")
+    if dlg.result is None:
+        return print("Cancelled.")
     try:
-        AlignmentPipeline(p).run()
+        GMMAlignPipeline(dlg.result).run()
     except Exception as e:
         print(f"\n[Error] {e}"); traceback.print_exc()
-        messagebox.showerror("Error", str(e))
+        try:
+            messagebox.showerror("Error", str(e))
+        except Exception:
+            pass
+
 
 if __name__ == "__main__":
     main()
