@@ -55,8 +55,17 @@ set_target_properties(silm_lse_zrange PROPERTIES
 )
 target_link_libraries(silm_lse_zrange CUDA::cudart)
 
+# --- Library 4: gmm_align ---
+add_library(gmm_align SHARED gmm_align.cu)
+set_target_properties(gmm_align PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    PREFIX ""
+    POSITION_INDEPENDENT_CODE ON
+)
+target_link_libraries(gmm_align CUDA::cudart)
+
 # --- Install ---
-install(TARGETS silm_gauss_fit gaussfit_Nbg silm_lse_zrange
+install(TARGETS silm_gauss_fit gaussfit_Nbg silm_lse_zrange gmm_align
         RUNTIME DESTINATION bin      # .dll on Windows
         LIBRARY DESTINATION lib      # .so on Linux
 )
@@ -66,5 +75,5 @@ message(STATUS "Build targets:")
 message(STATUS "  silm_gauss_fit   — 2D Gaussian MLE fitting (x, y, N, bg, sx, sy)")
 message(STATUS "  gaussfit_Nbg     — Fixed-position N/bg fitting")
 message(STATUS "  silm_lse_zrange  — SiLM LSE z-fitting")
+message(STATUS "  gmm_align        — GMM point-cloud multi-FOV registration")
 message(STATUS "")
-
