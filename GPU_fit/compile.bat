@@ -1,7 +1,7 @@
 @echo off
 REM  compile.bat — Build CUDA DLLs for SiLM Toolkit
 REM  Double-click to run. Window stays open.
-
+REM  Builds: silm_gauss_fit.dll, gaussfit_Nbg.dll, silm_lse_zrange.dll, gmm_align.dll
 
 if not defined _INNER (
     set _INNER=1
@@ -163,7 +163,7 @@ echo.
 
 set NF=-O3 --shared --compiler-options /MD
 
-echo   [1/3] silm_gauss_fit.dll ...
+echo   [1/4] silm_gauss_fit.dll ...
 nvcc %NF% %GENC% -o silm_gauss_fit.dll silm_gauss_fit.cu
 if errorlevel 1 (
     echo   [FAILED] See error above.
@@ -172,7 +172,7 @@ if errorlevel 1 (
 echo   [OK]
 echo.
 
-echo   [2/3] gaussfit_Nbg.dll ...
+echo   [2/4] gaussfit_Nbg.dll ...
 nvcc %NF% %GENC% -o gaussfit_Nbg.dll gaussfit_Nbg.cu
 if errorlevel 1 (
     echo   [FAILED] See error above.
@@ -181,7 +181,7 @@ if errorlevel 1 (
 echo   [OK]
 echo.
 
-echo   [3/3] silm_lse_zrange.dll ...
+echo   [3/4] silm_lse_zrange.dll ...
 nvcc %NF% %GENC% -o silm_lse_zrange.dll silm_lse_zrange.cu
 if errorlevel 1 (
     echo   [FAILED] See error above.
@@ -190,13 +190,23 @@ if errorlevel 1 (
 echo   [OK]
 echo.
 
+echo   [4/4] gmm_align.dll ...
+nvcc %NF% %GENC% -o gmm_align.dll gmm_align.cu
+if errorlevel 1 (
+    echo   [FAILED] See error above.
+    goto END
+)
+echo   [OK]
+echo.
+
 echo ====================================================
-echo   SUCCESS - All 3 DLLs built!
+echo   SUCCESS - All 4 DLLs built!
 echo ====================================================
 echo.
 dir /b *.dll 2>nul
 echo.
 echo   Copy these DLLs next to the Python scripts.
+echo   (gmm_align.dll is used by multi_fov_align_gmm.py)
 echo ====================================================
 
 :END
