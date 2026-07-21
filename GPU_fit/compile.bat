@@ -3,6 +3,7 @@ REM  compile.bat — Build CUDA DLLs for SiLM Toolkit
 REM  Double-click to run. Window stays open.
 REM  Builds: silm_gauss_fit.dll, gaussfit_Nbg.dll, silm_lse_zrange.dll, gmm_align.dll
 
+
 if not defined _INNER (
     set _INNER=1
     cmd /k call "%~f0" %*
