@@ -55,10 +55,10 @@ silm-toolkit/
     ├── silm_gauss_fit.cu       # 2D Gaussian MLE CUDA kernel
     ├── gaussfit_Nbg.cu         # N/bg fitting CUDA kernel
     ├── silm_lse_zrange.cu      # SiLM z-fitting CUDA kernel
+    ├── gmm_align.cu            # GMM point-cloud multi-FOV registration kernel
     ├── compile.bat             # Windows build script
     ├── Makefile                # Linux build script
     ├── CMakeLists.txt          # CMake cross-platform build
     ├── BUILD.md                # Detailed build instructions
     └── test_cuda_dlls.py       # DLL verification test
 ```
-
