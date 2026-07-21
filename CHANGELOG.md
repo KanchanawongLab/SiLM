@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.2.0] - 2026
+
+### Added
+- New CUDA library `gmm_align` (`GPU_fit/gmm_align.cu`, exported symbol `gmm_align_cuda`) for GPU-accelerated GMM point-cloud multi-FOV registration
+- `multi_fov_align.py` now performs fine alignment by maximizing a Gaussian-Mixture-Model objective over per-FOV single-molecule point clouds, with a `scipy` CPU fallback (`gmm_align_cpu`) when the DLL is unavailable
+
+### Changed
+- `multi_fov_align.py` now depends on two CUDA DLLs (`silm_gauss_fit.dll` for spot fitting and `gmm_align.dll` for registration), auto-loaded from `GPU_fit/` with no manual file dialog
+- Build scripts now produce four libraries instead of three: `compile.bat`, `Makefile`, and `CMakeLists.txt` all build `gmm_align` alongside the existing three
+- Updated `README.md`, `BUILD.md`, `pipeline_workflow.md`, `CONTRIBUTING.md`, and `api_reference.md` to document the fourth DLL and the GMM alignment workflow
+
 ## [2.1.0] - 2025
 
 ### Changed
@@ -52,4 +63,3 @@ All notable changes to this project will be documented in this file.
 ## [1.0.0] - 2024
 
 - Initial release with Chinese documentation
-
