@@ -26,7 +26,6 @@ Dependencies:
 # Author: LI Hangfeng
 
 
-
 import os
 import sys
 import numpy as np
@@ -63,6 +62,86 @@ def _tk_root():
     root.withdraw()
     root.attributes("-topmost", True)
     return root
+
+
+# ==========================================================================
+# Robust TIFF loader (ImageJ-style: follow each IFD's own offset)
+# ==========================================================================
+def load_tiff_stack(path):
+    """
+    Robustly load a TIFF stack as a 3-D float32 array (n_frames, H, W),
+    the way ImageJ does: follow every IFD's own StripOffset instead of
+    assuming a uniform stride.
+
+    Correctly handles:
+      - normal multi-page TIFF and BigTIFF
+      - ImageJ hyperstacks (few IFDs, frame count in metadata)
+      - single 2-D images
+      - stale/short 'shape' or series metadata that makes tifffile.imread
+        truncate (the "200 of 30000 frames" bug)
+      - BATCHED / piecewise-contiguous writers whose frame data is not one
+        uniform block (IFD gaps between batches) -- the case a naive memmap
+        of the whole file gets wrong past the first batch edge.
+    """
+    try:
+        with tifffile.TiffFile(path) as tif:
+            pages = tif.pages
+            n_pages = len(pages)
+            pg0 = pages[0]
+            if pg0.ndim != 2 or n_pages < 1:
+                raise ValueError("non-2D or empty page table")
+            H, W = pg0.shape
+            dtype = np.dtype(pg0.dtype)
+            frame_bytes = H * W * dtype.itemsize
+
+            # frames the series metadata claims (== what imread would return)
+            try:
+                sshape = tif.series[0].shape
+                n_series = int(np.prod(sshape[:-2])) if len(sshape) >= 3 else 1
+            except Exception:
+                n_series = 1
+
+            # Trust the page (IFD) table when it is at least as complete as the
+            # series. Otherwise (ImageJ single-IFD contiguous file: few pages,
+            # many frames in metadata) fall through to tifffile.imread.
+            if n_pages >= max(n_series, 1):
+                if n_pages != n_series and n_series > 1:
+                    print(f"    [load_tiff_stack] stale shape metadata: series "
+                          f"reports {n_series} frames but {n_pages} pages exist "
+                          f"-> loading all {n_pages}.")
+
+                # single-strip + uncompressed -> read each frame from its own
+                # offset (fast, layout-agnostic, exactly like ImageJ).
+                single_strip = all(len(p.dataoffsets) == 1 for p in pages)
+                uncompressed = int(getattr(pg0, "compression", 1)) == 1
+                if single_strip and uncompressed:
+                    offsets = [int(p.dataoffsets[0]) for p in pages]
+                    counts  = [int(p.databytecounts[0]) for p in pages]
+                    if all(c == frame_bytes for c in counts):
+                        out = np.empty((n_pages, H, W), dtype=np.float32)
+                        with open(path, "rb") as fh:
+                            for i, off in enumerate(offsets):
+                                fh.seek(off)
+                                out[i] = np.frombuffer(
+                                    fh.read(frame_bytes), dtype=dtype
+                                ).reshape(H, W)
+                        return out
+
+                # compressed / multi-strip / unusual -> decode each page safely
+                out = np.empty((n_pages, H, W), dtype=np.float32)
+                for i in range(n_pages):
+                    out[i] = pages[i].asarray()
+                return out
+    except Exception as e:
+        print(f"    [load_tiff_stack] page-table path unavailable ({e}); "
+              f"falling back to tifffile.imread")
+
+    arr = np.asarray(tifffile.imread(path), dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[np.newaxis, ...]
+    elif arr.ndim > 3:
+        arr = arr.reshape(-1, arr.shape[-2], arr.shape[-1])
+    return arr
 
 
 # ==========================================================================
@@ -117,7 +196,7 @@ def select_folder_and_load():
         path = os.path.join(folder, name)
         key = name.split("_")[0]  # "FOV1", "FOV2", etc.
         print(f"Loading {name} ...")
-        stacks[key] = tifffile.imread(path).astype(np.float32)
+        stacks[key] = load_tiff_stack(path)
         print(f"  {key} shape: {stacks[key].shape}")
 
     for key in stacks:
