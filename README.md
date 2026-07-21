@@ -8,17 +8,16 @@ A comprehensive Python toolkit for **Silicon-assisted Interferometric Localizati
 
 This toolkit implements a complete workflow for SiLM-based 3D super-resolution imaging:
 
-1. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images using high-fidelity interpolation
+1. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images via GMM point-cloud alignment
 2. **Spot Detection** — Automated single-molecule spot detection with interactive parameter tuning
 3. **SiLM Pipeline** — Gaussian MLE fitting, per-FOV photon estimation, and SiLM z-axis localization via LSE
 4. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
-5. **Public SiLM** - A graphical user interface (GUI) designed for: Calculating theoretical intensity curves. Computing the Cramér–Rao Lower Bound (CRLB) for localization precision in SiLM.
-6. **Raw data** - Raw data for testing and analysis can be found at: https://zenodo.org/records/15487082.
+
 ## Features
 
 - **Flexible FOV support**: Automatically handles 3 or 4 FOV configurations
-- **High-fidelity transforms**: Three transform modes — quintic B-spline, Fourier affine, Fourier shift
-- **CUDA acceleration**: GPU-accelerated Gaussian MLE, N/bg fitting, and SiLM z-fitting via custom DLLs
+- **GMM point-cloud alignment**: GPU-accelerated Gaussian-Mixture-Model registration of per-FOV localizations, with quintic B-spline warping
+- **CUDA acceleration**: GPU-accelerated Gaussian MLE, N/bg fitting, SiLM z-fitting, and GMM point-cloud registration via custom DLLs
 - **Interactive GUIs**: Tkinter/Qt5 parameter dialogs, OpenCV-based FOV selection, Matplotlib-based previews
 - **Drift correction**: Redundant Cross-Correlation (RCC) for sub-pixel XY drift correction
 - **Comprehensive output**: TIFF stacks, CSV parameters, NPY data files, and diagnostic plots
@@ -26,21 +25,19 @@ This toolkit implements a complete workflow for SiLM-based 3D super-resolution i
 ## Modules
 
 ### `multi_fov_align.py`
-Multi-FOV image alignment pipeline with three high-quality interpolation modes.
+Multi-FOV image alignment pipeline using GMM point-cloud registration.
 
 **Key features:**
-- Phase correlation + spot matching + ECC refinement alignment
-- Toggleable rotation and scale computation
-- Cubic spline interpolation for per-frame parameter estimation
-- Pixel-sum combined FOV output
-- Outlier detection and correction (MAD-based)
+- Coarse alignment via interactive circular-frame FOV center selection + crop
+- Per-FOV single-molecule spot detection with background-region subtraction
+- CUDA Gaussian MLE fitting (`silm_gauss_fit.dll`) to build per-FOV 2D point clouds
+- Fine alignment by maximizing a Gaussian-Mixture-Model objective on the GPU
+  (`gmm_align.dll`), one group of frames at a time — with a `scipy` CPU fallback
+- Cubic-spline interpolation of per-group parameters to every frame
+- Quintic B-spline warping, pixel-sum combined FOV output
+- MAD-based outlier detection and correction
 
-**Transform modes:**
-| Mode | Description | Best For |
-|------|-------------|----------|
-| `spline_warp` | 2D quintic B-spline (recommended) | General use, ~97% peak retention |
-| `fourier_affine` | Fourier triple-shear rotation + shift | Theoretically optimal quality |
-| `fourier_shift` | Fourier sub-pixel translation only | Pure translation scenarios |
+**Required CUDA DLLs:** `silm_gauss_fit.dll`, `gmm_align.dll` (auto-loaded from `GPU_fit/`).
 
 ### `silm_spot_detection.py`
 Automated spot detection and ROI extraction tool.
@@ -93,13 +90,16 @@ pip install -r requirements.txt
 
 ### Building the CUDA Libraries
 
-The pipeline requires three CUDA-accelerated shared libraries. Source code and build scripts are in the `GPU_fit/` subdirectory.
-The software has been successfully compiled and tested on **Windows** and is **strongly recommended** for use on this platform
+The pipeline requires four CUDA-accelerated shared libraries. Source code and build scripts are in the `GPU_fit/` subdirectory.
+
 | Library | Source | Function |
 |---------|--------|----------|
 | `silm_gauss_fit` | `GPU_fit/silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) |
 | `gaussfit_Nbg` | `GPU_fit/gaussfit_Nbg.cu` | Fixed-position N/bg Poisson MLE fitting |
 | `silm_lse_zrange` | `GPU_fit/silm_lse_zrange.cu` | SiLM z-axis lse with multi-start LM |
+| `gmm_align` | `GPU_fit/gmm_align.cu` | GMM point-cloud multi-FOV registration |
+
+> `silm_gauss_fit` and `gmm_align` are used by `multi_fov_align.py`; all four are used across the full pipeline.
 
 **Requirements:** NVIDIA GPU + CUDA Toolkit 11.0+ + C++ compiler (MSVC on Windows, GCC on Linux)
 
@@ -114,7 +114,7 @@ compile.bat          # auto-detects GPU architecture
 **Quick build (Linux):**
 ```bash
 cd GPU_fit
-make                 # builds all 3 .so files
+make                 # builds all 4 .so files
 make test            # verify GPU execution
 ```
 
@@ -126,7 +126,7 @@ cmake .. -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build . --config Release
 ```
 
-After building, the resulting `.dll` (Windows) or `.so` (Linux) files will be in the `GPU_fit/` directory. The Python scripts automatically search `GPU_fit/` for DLLs; manual file dialogs are also available.
+After building, the resulting `.dll` (Windows) or `.so` (Linux) files will be in the `GPU_fit/` directory. The Python scripts automatically load the DLLs from `GPU_fit/` — `multi_fov_align.py` loads them silently with no file dialog, while `silm_pipeline.py` accepts explicit `--*_dll` paths.
 
 For detailed build instructions, GPU architecture selection, troubleshooting, and manual `nvcc` commands, see **[GPU_fit/BUILD.md](GPU_fit/BUILD.md)**.
 
@@ -197,7 +197,7 @@ Load `.npy` result files and interactively explore the data with drift correctio
 ### Output
 - **Aligned stacks**: `FOV*_spline_align.tif` (uint16 TIFF)
 - **Combined FOV**: `combined_sum.tif` (pixel-sum overlay)
-- **Parameters**: `align_params.csv`, `residual_params.csv`
+- **Parameters**: `align_params.csv`, `group_params.csv`
 - **Results**: `full_results.npy` (dict with all localization data), `full_results.csv`
 
 ### Coordinate Convention
@@ -248,4 +248,3 @@ If you use this toolkit in your research, please cite:
 - SiLM methodology based on Fresnel optics for TE-polarized standing wave interference
 - Spot detection algorithm inspired by the [Picasso](https://github.com/jungmannlab/picasso) framework
 - RCC drift correction based on redundant cross-correlation methods
-
