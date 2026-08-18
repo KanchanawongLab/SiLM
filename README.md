@@ -238,7 +238,7 @@ If you use this toolkit in your research, please cite:
 ```bibtex
 @software{silm_toolkit,
   title={Chip-Based 3D Interferometric Nanoscopy},
-  url={https://github.com/KanchanawongLab/silm-toolkit},
+  url={https://github.com/KanchanawongLab/SiLM},
   year={2025}
 }
 ```
