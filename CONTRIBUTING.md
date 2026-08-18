@@ -30,7 +30,7 @@ Thank you for your interest in contributing to the SiLM Toolkit!
 ## Development Setup
 
 ```bash
-git clone https://github.com/KanchanawongLab/silm-toolkit.git
+git clone https://github.com/KanchanawongLab/silm-toolkit](https://github.com/KanchanawongLab/SiLM.git
 cd silm-toolkit
 pip install -r requirements.txt
 ```
