@@ -26,20 +26,27 @@ Workflow
       per-200-frame alignment parameters (dx, dy, x_scale, y_scale, angle).
       A scipy.optimize.minimize CPU fallback is provided when the DLL is
       unavailable.
-  7.  Cubic-spline interpolate the group parameters to every frame, then warp
+  6b. ROBUST POST-PROCESSING of the per-group parameters (new):
+        (a) reject groups whose point clouds are too sparse to register,
+        (b) reject parameters pinned to the optimiser bounds (non-convergence),
+        (c) reject local (Hampel / rolling-median) outliers,
+        rejected entries are repaired by interpolation from valid neighbours.
+  7.  Smooth-spline interpolate the group parameters to every frame (penalised
+      smoothing spline, strength auto-scaled by the sequence's own noise level;
+      set Smoothing = 0 for the classic exact cubic interpolation), then warp
       FOV1/FOV3[/FOV4] with Spline interpolation using the inverse mapping
       from alignment.docx.
 
-Outputs 
+Outputs (filenames identical to multi_fov_align.py)
 ---------------------------------------------------
   FOV*_spline_align.tif   aligned per-frame stacks
   FOV*_batch_aligned.tif  (optional) per-group constant-parameter stacks
   combined_sum.tif        pixel-sum overlay of the aligned FOVs
   align_params.csv        per-frame parameters
-  spline_params.png       parameter curves
+  spline_params.png       parameter curves (repaired groups marked with a red x)
   verify_*/overlay_*      verification plots
   point_clouds.npz        (traceability) per-FOV localisations
-  group_params.csv        (traceability) per-group parameters
+  group_params.csv        (traceability) per-group parameters + repair flags
 
 Dependencies: numpy scipy opencv-python tifffile matplotlib  (+ CUDA DLLs)
 Author: LI Hangfeng
@@ -369,6 +376,84 @@ def warp_fov_doc(image, params, order=5, convention='exact'):
 
 
 # =============================================================================
+# Robust parameter post-processing: outlier rejection + smoothing
+# =============================================================================
+def _robust_sigma(v):
+    """Noise level of a 1-D sequence, estimated from 2nd differences (robust
+    to smooth drift: differencing removes any locally-linear trend)."""
+    v = np.asarray(v, float)
+    if len(v) < 5:
+        return max(np.std(v), 1e-9)
+    d2 = np.diff(v, 2)
+    mad = np.median(np.abs(d2 - np.median(d2))) * 1.4826
+    return max(mad / np.sqrt(6.0), 1e-9)
+
+
+def _hampel_mask(v, window=15, n_sigma=3.0):
+    """Local rolling-median outlier mask (tolerates slow real drift)."""
+    v = np.asarray(v, float); n = len(v)
+    mask = np.zeros(n, bool)
+    if n < 5:
+        return mask
+    half = max(2, int(window) // 2)
+    gmad = np.median(np.abs(v - np.median(v))) * 1.4826
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        w = np.delete(v[lo:hi], i - lo)          # exclude the point itself
+        med = np.median(w)
+        mad = np.median(np.abs(w - med)) * 1.4826
+        if mad < 1e-12:
+            mad = gmad
+        if mad < 1e-12:
+            continue
+        if abs(v[i] - med) > n_sigma * mad:
+            mask[i] = True
+    return mask
+
+
+def _fill_invalid(v, bad, fallback=0.0):
+    """Linearly interpolate / edge-extrapolate over the flagged positions."""
+    v = np.asarray(v, float).copy()
+    good = ~np.asarray(bad, bool)
+    if not good.any():
+        v[:] = fallback
+        return v
+    idx = np.arange(len(v))
+    v[~good] = np.interp(idx[~good], idx[good], v[good])
+    return v
+
+
+def _smooth_curve(nodes, values, frames, strength=1.0, lo=None, hi=None):
+    """
+    Group values -> per-frame curve.
+      strength == 0 : exact cubic interpolation through every node (old behaviour)
+      strength  > 0 : penalised smoothing spline; the penalty is scaled by the
+                      sequence's own noise level, so `strength` is unit-free
+                      (1 = follow the data to within its noise, 5 = very stiff).
+    """
+    nodes = np.asarray(nodes, float); values = np.asarray(values, float)
+    n = len(nodes)
+    if n == 0:
+        return np.zeros(len(frames))
+    if n == 1:
+        return np.full(len(frames), values[0])
+    out = None
+    if n >= 5 and strength > 0:
+        try:
+            from scipy.interpolate import UnivariateSpline
+            s = strength * n * _robust_sigma(values) ** 2
+            out = UnivariateSpline(nodes, values, k=3, s=s)(frames)
+        except Exception:
+            out = None
+    if out is None:
+        bc = 'clamped' if n >= 3 else 'natural'
+        out = CubicSpline(nodes, values, bc_type=bc)(frames)
+    if lo is not None or hi is not None:
+        out = np.clip(out, lo, hi)
+    return out
+
+
+# =============================================================================
 # Parameter dialog
 # =============================================================================
 class ParameterDialog:
@@ -378,8 +463,8 @@ class ParameterDialog:
         self.root.title("Settings — GMM Point-Cloud FOV Alignment (3/4 FOV)")
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         sc = min(sw / 1920, sh / 1080, 1.0)
-        ww, wh = int(660 * sc), int(880 * sc)
-        self.root.geometry(f"{ww}x{wh}+{(sw-ww)//2}+{(sh-wh)//2}")
+        ww, wh = int(660 * sc), int(960 * sc)
+        self.root.geometry(f"{ww}x{wh}+{(sw-ww)//2}+{max((sh-wh)//2, 0)}")
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._cancel)
         self.root.mainloop()
@@ -388,6 +473,12 @@ class ParameterDialog:
         ttk.Label(parent, text=label).grid(row=r, column=0, sticky='e', padx=5, pady=2)
         v = tk.StringVar(value=str(default))
         ttk.Entry(parent, textvariable=v, width=width).grid(row=r, column=1, sticky='w', padx=5)
+        return v
+
+    def _row2(self, parent, r, label, default, width=10):
+        ttk.Label(parent, text=label).grid(row=r, column=2, sticky='e', padx=5, pady=2)
+        v = tk.StringVar(value=str(default))
+        ttk.Entry(parent, textvariable=v, width=width).grid(row=r, column=3, sticky='w', padx=5)
         return v
 
     def _build(self):
@@ -446,9 +537,17 @@ class ParameterDialog:
 
         self.v_angle = tk.BooleanVar(value=True); self.v_scale = tk.BooleanVar(value=True)
         ttk.Checkbutton(f, text="Compute rotation (angle)", variable=self.v_angle).grid(
-            row=R, column=0, columnspan=2, sticky='w', padx=10); 
+            row=R, column=0, columnspan=2, sticky='w', padx=10)
         ttk.Checkbutton(f, text="Compute scale (x/y)", variable=self.v_scale).grid(
             row=R, column=2, columnspan=2, sticky='w', padx=10); R += 1
+
+        ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
+        ttk.Label(f, text="Outlier rejection & smoothing (per-group parameters)",
+                  font=('Arial', 10, 'bold')).grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
+        self.v_owin = self._row(f, R, "Outlier window (groups):", 15)
+        self.v_onsig = self._row2(f, R, "Outlier MAD x:", 3.0); R += 1
+        self.v_minspots = self._row(f, R, "Min spots / group:", 50)
+        self.v_smooth = self._row2(f, R, "Smoothing (0=exact):", 1.0); R += 1
 
         ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
         self.v_batch_out = tk.BooleanVar(value=False)
@@ -465,12 +564,6 @@ class ParameterDialog:
         ttk.Button(bf, text="OK", width=12, command=self._ok).pack(side='left', padx=8)
         ttk.Button(bf, text="Cancel", width=12, command=self._cancel).pack(side='left', padx=8)
         self._toggle_fov4()
-
-    def _row2(self, parent, r, label, default, width=10):
-        ttk.Label(parent, text=label).grid(row=r, column=2, sticky='e', padx=5, pady=2)
-        v = tk.StringVar(value=str(default))
-        ttk.Entry(parent, textvariable=v, width=width).grid(row=r, column=3, sticky='w', padx=5)
-        return v
 
     def _toggle_fov4(self):
         show = self.v_nfov.get() == 4
@@ -495,6 +588,8 @@ class ParameterDialog:
                 'trans_lo': float(self.v_tlo.get()), 'trans_hi': float(self.v_thi.get()),
                 'angle_lo_deg': float(self.v_alo.get()), 'angle_hi_deg': float(self.v_ahi.get()),
                 'enable_angle': self.v_angle.get(), 'enable_scale': self.v_scale.get(),
+                'out_win': int(self.v_owin.get()), 'out_nsig': float(self.v_onsig.get()),
+                'min_spots': int(self.v_minspots.get()), 'smooth': float(self.v_smooth.get()),
                 'save_batch': self.v_batch_out.get(), 'save_verify': self.v_verify.get(),
                 'bigtiff': self.v_bigtiff.get(),
             }
@@ -669,6 +764,9 @@ class GMMAlignPipeline:
         self.clouds = {}         # {fov_idx: dict(frame,x,y,sx,sy)}
         self.det_cfg = {}        # {fov_idx: cfg}
         self.gfit = None; self.gmm = None
+        self.group_counts = {}   # {mov_idx: [G,2] (n_ref, n_mov) per group}
+        self.group_bad = {}      # {mov_idx: [G,5] bool outlier flags}
+        self.group_raw = {}      # {mov_idx: [G,5] parameters before repair}
 
     # ---- I/O ----
     def _select(self):
@@ -863,13 +961,15 @@ class GMMAlignPipeline:
         G = len(starts)
         self.group_params = {mi: np.zeros((G, 5), np.float32) for mi in self.mov_indices}
         for mi in self.mov_indices:
-            ref_groups, mov_groups = [], []
+            ref_groups, mov_groups, counts = [], [], []
             for s0 in starts:
                 s1 = min(s0 + self.every, self.ch)
                 rx, ry, rsx, rsy = self._group_cloud(REF_IDX, s0, s1)
                 mx, my, _, _ = self._group_cloud(mi, s0, s1)
                 ref_groups.append((rx, ry, rsx, rsy))
                 mov_groups.append((mx, my))
+                counts.append((len(rx), len(mx)))
+            self.group_counts[mi] = np.asarray(counts, np.int32)
             bnd = dict(scale_lo=self.p['scale_lo'], scale_hi=self.p['scale_hi'],
                        trans_lo=self.p['trans_lo'], trans_hi=self.p['trans_hi'],
                        angle_lo=np.radians(self.p['angle_lo_deg']),
@@ -894,42 +994,108 @@ class GMMAlignPipeline:
         self._fix_outliers()
         self._save_group_csv()
 
-    def _fix_outliers(self, thr=3.0):
+    # ---- outlier rejection ----
+    def _fix_outliers(self):
+        """
+        Three-stage rejection, per moving FOV and per parameter:
+          (a) groups whose point clouds are too sparse to register reliably
+          (b) parameters sitting on the optimiser bounds (= non-convergence)
+          (c) local (Hampel) outliers w.r.t. a rolling median
+        Flagged entries are replaced by linear interpolation from their
+        nearest valid neighbours; the flags are kept for plotting / CSV.
+        """
+        win = int(self.p.get('out_win', 15))
+        nsig = float(self.p.get('out_nsig', 3.0))
+        nmin = int(self.p.get('min_spots', 50))
+        lims = [(self.p['trans_lo'], self.p['trans_hi']),
+                (self.p['trans_lo'], self.p['trans_hi']),
+                (self.p['scale_lo'], self.p['scale_hi']),
+                (self.p['scale_lo'], self.p['scale_hi']),
+                (np.radians(self.p['angle_lo_deg']), np.radians(self.p['angle_hi_deg']))]
+        defaults = [0.0, 0.0, 1.0, 1.0, 0.0]
+        active = [True, True, bool(self.p['enable_scale']), bool(self.p['enable_scale']),
+                  bool(self.p['enable_angle'])]
+        names = ['dx', 'dy', 'x_scale', 'y_scale', 'angle']
+
+        print("\n[Outlier rejection] per-group parameters")
         for mi in self.mov_indices:
-            P = self.group_params[mi]; n = len(P)
-            if n < 3:
+            P = self.group_params[mi].astype(np.float64)
+            self.group_raw[mi] = P.copy()
+            n = len(P)
+            bad = np.zeros((n, 5), bool)
+            if n < 5:
+                self.group_bad[mi] = bad
+                print(f"  FOV{mi+1}: only {n} group(s) — rejection skipped")
                 continue
+
+            # (a) sparse groups
+            cnt = self.group_counts.get(mi)
+            if cnt is not None and len(cnt) == n:
+                sparse = (cnt[:, 0] < nmin) | (cnt[:, 1] < nmin)
+                if sparse.sum() < 0.5 * n:          # don't reject everything
+                    bad |= sparse[:, None]
+                    if sparse.any():
+                        print(f"  FOV{mi+1}: {int(sparse.sum())} sparse group(s) "
+                              f"(<{nmin} spots) rejected")
+                elif sparse.any():
+                    print(f"  [warn] FOV{mi+1}: {int(sparse.sum())}/{n} groups below "
+                          f"{nmin} spots — threshold ignored (lower 'Min spots / group')")
+
+            # (b) parameters pinned to the bounds
             for c in range(5):
-                v = P[:, c].astype(np.float64)
-                med = np.median(v); mad = np.median(np.abs(v - med)) * 1.4826
-                if mad < 1e-12:
+                if not active[c]:
                     continue
-                out = np.abs(v - med) > thr * mad
-                for k in np.where(out)[0]:
-                    left = next((v[j] for j in range(k-1, -1, -1) if not out[j]), None)
-                    right = next((v[j] for j in range(k+1, n) if not out[j]), None)
-                    if left is not None and right is not None:
-                        v[k] = 0.5*(left+right)
-                    elif left is not None:
-                        v[k] = left
-                    elif right is not None:
-                        v[k] = right
-                P[:, c] = v
+                loc, hic = lims[c]
+                tol = 1e-3 * max(hic - loc, 1e-12)
+                hit = (P[:, c] <= loc + tol) | (P[:, c] >= hic - tol)
+                if 0 < hit.sum() < 0.3 * n:         # a few = failure, many = wrong bounds
+                    bad[:, c] |= hit
+                    print(f"  FOV{mi+1} {names[c]:8s}: {int(hit.sum())} group(s) on the bound")
+                elif hit.sum() >= 0.3 * n:
+                    print(f"  [warn] FOV{mi+1} {names[c]}: {int(hit.sum())}/{n} groups "
+                          f"on the bound — widen the limits in the dialog")
+
+            # (c) local outliers, two passes (a big spike inflates the first MAD)
+            for _ in range(2):
+                for c in range(5):
+                    if not active[c]:
+                        continue
+                    v = _fill_invalid(P[:, c], bad[:, c], defaults[c])
+                    bad[:, c] |= _hampel_mask(v, win, nsig)
+                    P[:, c] = _fill_invalid(v, bad[:, c], defaults[c])
+
+            for c in range(5):
+                if not active[c]:
+                    P[:, c] = defaults[c]
+                else:
+                    P[:, c] = np.clip(P[:, c], lims[c][0], lims[c][1])
+                if bad[:, c].any():
+                    print(f"  FOV{mi+1} {names[c]:8s}: {int(bad[:, c].sum())}/{n} "
+                          f"group(s) replaced ({100.0*bad[:, c].sum()/n:.1f}%)")
+            self.group_params[mi] = P.astype(np.float32)
+            self.group_bad[mi] = bad
 
     def _save_group_csv(self):
         path = os.path.join(self.outdir, "group_params.csv")
         with open(path, "w") as f:
             cols = ["group", "center_frame"]
             for mi in self.mov_indices:
-                cols += [f"fov{mi+1}_dx", f"fov{mi+1}_dy", f"fov{mi+1}_angle_deg",
-                         f"fov{mi+1}_x_scale", f"fov{mi+1}_y_scale"]
+                cols += [f"fov{mi+1}_n_ref", f"fov{mi+1}_n_mov",
+                         f"fov{mi+1}_dx", f"fov{mi+1}_dy", f"fov{mi+1}_angle_deg",
+                         f"fov{mi+1}_x_scale", f"fov{mi+1}_y_scale",
+                         f"fov{mi+1}_repaired"]
             f.write(",".join(cols) + "\n")
             for gi, cf in enumerate(self.centers_frame):
                 row = [str(gi), str(cf)]
                 for mi in self.mov_indices:
                     dx, dy, xs, ys, a = self.group_params[mi][gi]
-                    row += [f"{dx:.6f}", f"{dy:.6f}", f"{np.degrees(a):.6f}",
-                            f"{xs:.8f}", f"{ys:.8f}"]
+                    cnt = self.group_counts.get(mi)
+                    nr, nm = (cnt[gi] if cnt is not None and gi < len(cnt) else (-1, -1))
+                    bad = self.group_bad.get(mi)
+                    rep = int(bad[gi].any()) if bad is not None and gi < len(bad) else 0
+                    row += [str(int(nr)), str(int(nm)),
+                            f"{dx:.6f}", f"{dy:.6f}", f"{np.degrees(a):.6f}",
+                            f"{xs:.8f}", f"{ys:.8f}", str(rep)]
                 f.write(",".join(row) + "\n")
         print(f"  group params -> {path}")
 
@@ -937,19 +1103,30 @@ class GMMAlignPipeline:
     def _spline(self):
         nodes = np.array(self.centers_frame, np.float64)
         frames = np.arange(self.ch, dtype=np.float64)
+        strength = float(self.p.get('smooth', 1.0))
+        lims = [(self.p['trans_lo'], self.p['trans_hi']),
+                (self.p['trans_lo'], self.p['trans_hi']),
+                (self.p['scale_lo'], self.p['scale_hi']),
+                (self.p['scale_lo'], self.p['scale_hi']),
+                (np.radians(self.p['angle_lo_deg']), np.radians(self.p['angle_hi_deg']))]
         self.frame_params = {}
+        print(f"\n[Spline] smoothing strength = {strength} "
+              f"({'exact interpolation' if strength <= 0 else 'penalised smoothing spline'})")
         for mi in self.mov_indices:
             P = self.group_params[mi]
-            if len(nodes) < 2:
-                base = P[0] if len(P) else np.array([0, 0, 1, 1, 0], float)
-                fp = np.tile(base, (self.ch, 1))
-            else:
-                bc = 'clamped' if len(nodes) >= 3 else 'natural'
-                fp = np.zeros((self.ch, 5))
-                for c in range(5):
-                    spl = CubicSpline(nodes, P[:, c], bc_type=bc)
-                    fp[:, c] = spl(frames)
+            fp = np.zeros((self.ch, 5))
+            for c in range(5):
+                fp[:, c] = _smooth_curve(nodes, P[:, c], frames, strength,
+                                         lims[c][0], lims[c][1])
+            if not self.p['enable_angle']:
+                fp[:, 4] = 0.0
+            if not self.p['enable_scale']:
+                fp[:, 2] = 1.0; fp[:, 3] = 1.0
             self.frame_params[mi] = fp
+            d = np.abs(np.diff(fp[:, :2], axis=0)).max() if self.ch > 1 else 0.0
+            rng = fp[:, :2].max(axis=0) - fp[:, :2].min(axis=0)
+            print(f"  FOV{mi+1}: max frame-to-frame shift change = {d*1000:.3f} milli-px, "
+                  f"total dx/dy range = {rng[0]:.3f}/{rng[1]:.3f} px")
         self._save_frame_csv()
         self._plot_params(nodes)
 
@@ -976,14 +1153,22 @@ class GMMAlignPipeline:
         frames = np.arange(self.ch)
         titles = ['dx (px)', 'dy (px)', 'x_scale', 'y_scale', 'angle (deg)']
         for r, mi in enumerate(self.mov_indices):
-            P = self.group_params[mi]; fp = self.frame_params[mi]
+            P = self.group_params[mi]
+            raw = self.group_raw.get(mi, P)
+            fp = self.frame_params[mi]
+            bad = self.group_bad.get(mi, np.zeros(P.shape, bool))
             for c in range(5):
                 ax = axes[r][c]
-                yv = fp[:, c].copy(); nv = P[:, c].copy()
+                yv = fp[:, c].copy(); nv = P[:, c].copy(); rv = raw[:, c].copy()
                 if c == 4:
-                    yv = np.degrees(yv); nv = np.degrees(nv)
-                ax.plot(frames, yv, '-', lw=0.8, alpha=0.8, label='spline')
-                ax.plot(nodes, nv, 'ro', ms=4, label='groups')
+                    yv = np.degrees(yv); nv = np.degrees(nv); rv = np.degrees(rv)
+                m = bad[:, c]
+                if m.any():
+                    ax.plot(nodes[m], rv[m], '.', ms=5, color='0.7', label='raw (rejected)')
+                ax.plot(nodes[~m], nv[~m], 'o', ms=4, color='C2', label='groups')
+                if m.any():
+                    ax.plot(nodes[m], nv[m], 'x', ms=7, color='r', mew=1.6, label='repaired')
+                ax.plot(frames, yv, '-', lw=1.2, color='C0', label='smoothed')
                 ax.set_title(f"FOV{mi+1}->FOV{REF_IDX+1} {titles[c]}", fontsize=9)
                 ax.grid(alpha=0.3); ax.legend(fontsize=7)
         plt.tight_layout()
