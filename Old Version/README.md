@@ -1,6 +1,6 @@
 
 SiLM Package Overview
-This repository contains essential components for running and analyzing Structured Illumination Localization Microscopy (SiLM) experiments. The project is organized into the following three main folders:
+This repository contains essential components for running and analyzing Silicon-assisted Interferometric Localization Microscopy (SiLM) experiments. The project is organized into the following three main folders:
 
 📁 1. CUDA Source Codes
 Source code for generating the GPU DLL functions in SiLM, enabling high-performance computations.
