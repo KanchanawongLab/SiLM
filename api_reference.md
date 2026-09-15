@@ -1,5 +1,7 @@
 # API Reference
 
+> Windows only — all DLL wrappers load `.dll` files via `ctypes`.
+
 ## multi_fov_align.py
 
 GMM point-cloud multi-FOV alignment. Requires two CUDA DLLs (`silm_gauss_fit.dll`,
@@ -45,7 +47,12 @@ Warp a FOV image using the inverse affine mapping from the alignment model.
 ### Classes
 
 #### `ParameterDialog`
-Tkinter dialog collecting image dimensions, crop/group sizes, outlier threshold, and rotation/scale toggles.
+Tkinter dialog collecting image dimensions, I/O batch size, crop/group sizes, FOV count and
+centres, camera parameters, PSF/fit settings, rotation and scale toggles, outlier threshold,
+and output options (batch TIFF, verification plots, BigTIFF).
+
+> `multi_fov_align_lib.py` defines a separate, older `ParameterDialog` used by its
+> standalone `AlignmentPipeline`. The two are not interchangeable.
 
 #### `GMMAlignPipeline`
 Main pipeline orchestrating the complete GMM alignment workflow (FOV selection → spot detection → Gaussian fit → GMM registration → spline warp → output).
@@ -57,16 +64,54 @@ Main pipeline orchestrating the complete GMM alignment workflow (FOV selection �
 
 ---
 
+## multi_fov_align_lib.py
+
+Support library imported by `multi_fov_align.py`. Not intended to be run directly
+(it does have a `main()` for the legacy standalone alignment pipeline).
+
+### Transform Functions
+
+#### `spline_warp_2d(image, params, output_shape=None, order=5)`
+Quintic B-spline affine warp. The transform backend used by the current pipeline.
+
+#### `fourier_affine_2d(image, params, output_shape=None)`
+Fourier triple-shear rotation plus frequency-domain shift.
+
+#### `fourier_shift_2d(image, tx, ty)`
+Pure Fourier sub-pixel translation.
+
+#### `apply_transform_by_mode(image, params, mode, output_shape=None)`
+Dispatch to one of the three backends; `mode` ∈ `'spline_warp'`, `'fourier_affine'`, `'fourier_shift'`.
+
+#### `transform_coordinates(x, y, params)`
+Apply the forward affine model to point coordinates.
+
+### Utilities
+
+#### `compute_crop_regions(fov_centers, crop_size, img_h, img_w)`
+Convert FOV centres into clipped crop rectangles.
+
+#### `fix_outlier_params(batch_params, threshold_sigma, label_name="")`
+MAD-based outlier detection with neighbour interpolation.
+
+### Classes
+
+- `InteractiveFOVSelector` — OpenCV FOV-centre selection with contrast controls (used by `multi_fov_align.py`)
+- `ParameterDialog`, `SaveOptionsDialog` — Tkinter dialogs for the legacy pipeline
+- `IntensityNormalizer`, `SpotDetector`, `RobustAlignmentEngine`, `AlignmentPipeline` — legacy standalone alignment pipeline
+
+---
+
 ## silm_spot_detection.py
 
 ### Functions
 
-#### `detect_spots_single_frame(image, box_size, min_net_gradient)`
+#### `detect_spots_single_frame(image, box_size, min_net_gradient, min_distance=None)`
 Detect spots in a single frame using net gradient thresholding.
 
 **Returns:** `(n, 2)` array of `[x, y]` coordinates
 
-#### `detect_all_frames(fov_sum, box_size, threshold)`
+#### `detect_all_frames(fov_sum, box_size, threshold, min_distance=None)`
 Run detection across all frames.
 
 **Returns:** `(n, 3)` array of `[frame, x, y]`
@@ -76,7 +121,7 @@ Extract ROI patches at detected positions.
 
 **Returns:** `(n, box_size, box_size)` float32 array
 
-#### `convert_to_photons(fov, sensitivity, baseline, em_gain, qe)`
+#### `convert_to_photons(fov, sensitivity, baseline, em_gain, qe, clip_negative=True)`
 Convert raw camera counts to photon estimates.
 
 ---
@@ -97,13 +142,16 @@ Fixed-position N/bg fitter.
 **Methods:**
 - `fit(patches, x, y, sx, sy, iterations=200)` → dict with keys: `N`, `bg`, `crlb_N`, `crlb_bg`, `llr`
 
-#### `SiLMZFitterDLL(dll_path, iterations=100, fit_mode=1)`
-SiLM Poisson MLE z-fitter.
+#### `SiLMZFitterDLL(dll_path, iterations=100, fit_mode=1, n_z_starts=100)`
+SiLM least-squares (LSE) z-fitter with multi-start Levenberg-Marquardt.
+
+- `n_z_starts <= 1` — a single LM fit from the midpoint of `[zmin, zmax]`
+- `n_z_starts >= 2` — that many uniformly spaced starts, keeping the global LSE-best
 
 **Methods:**
 - `fit(Fsimarr, anglerTE, absrTE, zfact, zmin, zmax)` → `(fitresult, fiterror)`
   - `fitresult`: `(n, 2)` — `[z_nm, A_scale]`
-  - `fiterror`: `(n, 3)` — `[residual, CRLB_var_z, CRLB_var_I]`
+  - `fiterror`: `(n, 3)` — `[LSE residual, CRLB_var_z, CRLB_var_A]`
 
 ### Optics Functions
 
@@ -123,7 +171,7 @@ ROI sum mode photon estimation.
 
 ### Core Functions
 
-#### `compute_drift_xy(frames, x, y, window_size, pixel_size_xy, ...)`
+#### `compute_drift_xy(frames, x, y, window_size, pixel_size_xy, frame_range=None, upsample_factor=100, progress_cb=None)`
 RCC-based XY drift computation.
 
 **Returns:** `(drift_x, drift_y, all_frames)`
@@ -133,7 +181,7 @@ Cross-correlation alignment between two point clouds.
 
 **Returns:** `(dx_nm, dy_nm, cc_value)`
 
-#### `compute_silm_params(angles_deg, wavelength, n_med, n_ox, n_si, d_ox)`
+#### `compute_silm_params(angles_deg, wavelength=639.0, n_med=1.331, n_ox=1.456, n_si=3.856, d_ox=481.0)`
 SiLM Fresnel optics computation (standalone version).
 
 **Returns:** `(absrTE, anglerTE, zfact)`

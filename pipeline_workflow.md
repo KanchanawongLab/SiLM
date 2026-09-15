@@ -9,22 +9,23 @@ This document describes the complete SiLM data processing workflow from raw imag
 - Sufficient RAM for image stack processing (recommended: 16 GB+)
 
 ### Software
+- Windows (the toolkit is Windows-only — GPU fitting is loaded from `.dll` files)
 - Python 3.8 or later
-- CUDA Toolkit 11.0+ installed and in PATH
+- CUDA Toolkit 11.0+ installed and on `PATH`
 - Four CUDA DLLs (see [DLL Setup](#dll-setup))
 
 ### DLL Setup
 
-All CUDA source files and build scripts are in the `GPU_fit/` subdirectory. Build the DLLs before running the pipeline (see [GPU_fit/BUILD.md](GPU_fit/BUILD.md)).
+All CUDA source files and the `compile.bat` build script are in the `GPU_fit/` subdirectory. Pre-built DLLs are included in the package; rebuild them if they do not match your GPU or CUDA version (see [GPU_fit/BUILD.md](GPU_fit/BUILD.md)).
 
 | DLL File | Location | Purpose | Interface |
 |----------|----------|---------|-----------|
 | `silm_gauss_fit.dll` | `GPU_fit/` | 2D Gaussian MLE fitting | `gaussfit_mle_sigmaxy(data, fit, err, n, sz, sigma, iters)` |
 | `gaussfit_Nbg.dll` | `GPU_fit/` | Fixed-position N/bg fitting | `fit_Nbg_cuda(patches, x, y, sx, sy, n, H, W, iters, N, bg, ...)` |
-| `silm_lse_zrange.dll` | `GPU_fit/` | SiLM z-axis lse fitting | `pysilmfitz(data, absr, angr, zf, n, M, iters, res, err, mode, zrange, interval)` |
+| `silm_lse_zrange.dll` | `GPU_fit/` | SiLM z-axis LSE fitting | `pysilmfitz(data, absr, angr, zf, n, M, iters, res, err, mode, zrange, interval, n_z_starts)` |
 | `gmm_align.dll` | `GPU_fit/` | GMM point-cloud multi-FOV registration | `gmm_align_cuda(ref_xy_sxsy, ref_off, mov_xy, mov_off, params_out, obj_out, n_groups, ...)` |
 
-All DLLs include an `addone` function for GPU connectivity testing. The Python scripts automatically load the required DLLs from `GPU_fit/`: `multi_fov_align.py` uses `silm_gauss_fit.dll` + `gmm_align.dll`; `silm_pipeline.py` uses `silm_gauss_fit.dll` + `gaussfit_Nbg.dll` + `silm_lse_zrange.dll`.
+`silm_lse_zrange.dll` and `gmm_align.dll` export an `addone` function for GPU connectivity testing; `silm_gauss_fit.dll` exports `query_cuda_devices` and `gaussfit_Nbg.dll` exports `get_device_count` for the same purpose. The Python scripts automatically load the required DLLs from `GPU_fit/`: `multi_fov_align.py` uses `silm_gauss_fit.dll` + `gmm_align.dll`; `silm_pipeline.py` uses `silm_gauss_fit.dll` + `gaussfit_Nbg.dll` + `silm_lse_zrange.dll`.
 
 ---
 
@@ -77,6 +78,8 @@ output_dir/
 ├── FOV2_spline_align.tif
 ├── FOV3_spline_align.tif
 ├── combined_sum.tif
+├── combined_sum_uint32.tif
+├── combined_sum_norm16.tif
 ├── align_params.csv        # per-frame parameters
 ├── group_params.csv        # per-group parameters (traceability)
 ├── point_clouds.npz        # per-FOV localizations (traceability)
@@ -146,7 +149,7 @@ detection_results/
 
 ### Input
 - Detection results from Step 2
-- Three CUDA DLLs (pre-built in `GPU_fit/` directory)
+- Three CUDA DLLs from `GPU_fit/`: `silm_gauss_fit.dll`, `gaussfit_Nbg.dll`, `silm_lse_zrange.dll`
 
 ### Workflow
 
@@ -161,10 +164,10 @@ detection_results/
 
 4. **Beta Correction** — Scale photon counts per FOV: `N_corr = N × beta`
 
-5. **SiLM z-Fitting** — Poisson MLE with multi-start Levenberg-Marquardt:
+5. **SiLM z-Fitting** — Least-squares (LSE) fitting with multi-start Levenberg-Marquardt:
    - Fresnel reflection coefficient computation
-   - z-range partitioning for global optimization
-   - Output: z (nm), A_scale, CRLB(z)
+   - `n_z_starts` uniformly spaced starts across `[zmin, zmax]` (default 100); set to 0 or 1 for a single fit from the midpoint
+   - Output: z (nm), A_scale, LSE residual, CRLB(z), CRLB(A)
 
 6. **Visualization** — 6-panel overview:
    - (a) XY scatter colored by z
@@ -212,15 +215,17 @@ silm_results/
 - The alignment pipeline reads data in batches to limit RAM usage
 
 ### CUDA Issues
-- Ensure `cudart64_*.dll` is in your system PATH
-- Verify GPU architecture matches DLL compilation target
-- Use `addone` test (built into DLLs) to verify GPU connectivity
+- Ensure `cudart64_*.dll` is on your system `PATH`
+- Verify GPU architecture matches the DLL compilation target
+- Run `GPU_fit/test_cuda_dlls.py` to verify GPU connectivity and fitting for all four DLLs
+- CUDA `error code 35` means the GPU driver is older than the CUDA version the DLLs were built against
 
 ### Alignment Quality
-- Start with `spline_warp` mode (most robust)
+- Warping uses quintic B-spline interpolation throughout (peak retention ≈97%)
 - Disable rotation/scale if only translation drift is expected
-- Increase alignment interval for faster processing (at cost of temporal resolution)
-- Lower outlier threshold (e.g., 2.0σ) for noisy datasets
+- Increase the group size (frames per alignment group) for faster processing, at the cost of temporal resolution
+- Lower the outlier threshold (e.g., 2.0σ) for noisy datasets
+- If `gmm_align.dll` is missing the `scipy` CPU fallback is used — same result, much slower
 
 ### Detection Tuning
 - Higher threshold → fewer false positives, may miss dim spots

@@ -13,6 +13,35 @@ This toolkit implements a complete workflow for SiLM-based 3D super-resolution i
 3. **SiLM Pipeline** — Gaussian MLE fitting, per-FOV photon estimation, and SiLM z-axis localization via LSE
 4. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
 
+## Quick Start
+
+Download and unzip the package anywhere, then:
+
+```cmd
+:: 1 — create the Python environment
+conda create -n silm python=3.10
+conda activate silm
+cd path\to\SiLM
+pip install -r requirements.txt
+
+:: 2 — build the CUDA DLLs (skip if the included ones already work)
+cd GPU_fit
+compile.bat
+
+:: 3 — check that the GPU side is working
+python test_cuda_dlls.py
+
+:: 4 — run the pipeline, one step at a time
+cd ..
+python multi_fov_align.py
+python silm_spot_detection.py
+python silm_pipeline.py
+python silm_viewer.py
+```
+
+Each script opens its own dialogs, so no arguments are needed. Details for every
+step are in [Installation](#installation) and [Usage](#usage) below.
+
 ## Features
 
 - **Flexible FOV support**: Automatically handles 3 or 4 FOV configurations
@@ -38,6 +67,15 @@ Multi-FOV image alignment pipeline using GMM point-cloud registration.
 - MAD-based outlier detection and correction
 
 **Required CUDA DLLs:** `silm_gauss_fit.dll`, `gmm_align.dll` (auto-loaded from `GPU_fit/`).
+
+### `multi_fov_align_lib.py`
+Support library imported by `multi_fov_align.py` — not run directly.
+
+**Contents:**
+- Transform backends: `spline_warp_2d` (quintic B-spline), `fourier_affine_2d`, `fourier_shift_2d`
+- `InteractiveFOVSelector` — OpenCV FOV centre selection with contrast controls
+- `compute_crop_regions`, `fix_outlier_params` (MAD-based outlier correction)
+- `ParameterDialog`, `SaveOptionsDialog`, `SpotDetector`, `RobustAlignmentEngine`, `AlignmentPipeline`
 
 ### `silm_spot_detection.py`
 Automated spot detection and ROI extraction tool.
@@ -76,13 +114,17 @@ PyQt5-based interactive viewer for multi-dataset SiLM results.
 
 ### Prerequisites
 
+- **Windows** (the toolkit is Windows-only — all GPU fitting goes through `.dll` files)
 - Python 3.8+
-- NVIDIA GPU with CUDA Toolkit (for DLL-based fitting)
-- Windows recommended (DLL support); Linux possible with .so equivalents
+- NVIDIA GPU with CUDA Toolkit 11.0+ (Compute Capability 5.0+)
+- Visual Studio 2019/2022 Build Tools with "Desktop development with C++" (only needed to rebuild the DLLs)
 
 ### Python Dependencies
 
-```bash
+Unzip the package to a path without spaces or non-ASCII characters, open a
+Command Prompt in that folder, and create the environment:
+
+```cmd
 conda create -n silm python=3.10
 conda activate silm
 pip install -r requirements.txt
@@ -90,48 +132,35 @@ pip install -r requirements.txt
 
 ### Building the CUDA Libraries
 
-The pipeline requires four CUDA-accelerated shared libraries. Source code and build scripts are in the `GPU_fit/` subdirectory.
+The pipeline requires four CUDA-accelerated DLLs. Source code and the build script are in the `GPU_fit/` subdirectory. Pre-built DLLs are included in `GPU_fit/` and work on most recent NVIDIA GPUs. Rebuild them only if `test_cuda_dlls.py` fails or you hit a CUDA architecture error.
 
-| Library | Source | Function |
-|---------|--------|----------|
-| `silm_gauss_fit` | `GPU_fit/silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) |
-| `gaussfit_Nbg` | `GPU_fit/gaussfit_Nbg.cu` | Fixed-position N/bg Poisson MLE fitting |
-| `silm_lse_zrange` | `GPU_fit/silm_lse_zrange.cu` | SiLM z-axis lse with multi-start LM |
-| `gmm_align` | `GPU_fit/gmm_align.cu` | GMM point-cloud multi-FOV registration |
+| DLL | Source | Function |
+|-----|--------|----------|
+| `silm_gauss_fit.dll` | `GPU_fit/silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) |
+| `gaussfit_Nbg.dll` | `GPU_fit/gaussfit_Nbg.cu` | Fixed-position N/bg Poisson MLE fitting |
+| `silm_lse_zrange.dll` | `GPU_fit/silm_lse_zrange.cu` | SiLM z-axis LSE fitting with multi-start LM |
+| `gmm_align.dll` | `GPU_fit/gmm_align.cu` | GMM point-cloud multi-FOV registration |
 
-> `silm_gauss_fit` and `gmm_align` are used by `multi_fov_align.py`; all four are used across the full pipeline.
+> `silm_gauss_fit` and `gmm_align` are used by `multi_fov_align.py`; `silm_gauss_fit`, `gaussfit_Nbg`, and `silm_lse_zrange` are used by `silm_pipeline.py`.
 
-**Requirements:** NVIDIA GPU + CUDA Toolkit 11.0+ + C++ compiler (MSVC on Windows, GCC on Linux)
+**Requirements:** NVIDIA GPU + CUDA Toolkit 11.0+ + MSVC (Visual Studio Build Tools)
 
-**Quick build (Windows):**
+**Build:**
 ```cmd
 cd GPU_fit
-compile.bat          # auto-detects GPU architecture
+compile.bat
 ```
 
-> **Note (PowerShell):** If using PowerShell, run `.\compile.bat` instead of `compile.bat`.
+`compile.bat` finds `cl.exe` and `nvcc`, probes which GPU architectures your CUDA Toolkit supports, and builds all four DLLs. You can also double-click it in Explorer.
 
-**Quick build (Linux):**
-```bash
-cd GPU_fit
-make                 # builds all 4 .so files
-make test            # verify GPU execution
-```
+> **Note (PowerShell):** run `.\compile.bat` instead of `compile.bat`.
 
-**CMake (cross-platform):**
-```bash
-cd GPU_fit
-mkdir build && cd build
-cmake .. -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build . --config Release
-```
+The rebuilt `.dll` files overwrite the ones in `GPU_fit/`. The Python scripts load them from there automatically — `multi_fov_align.py` loads them silently with no file dialog, while `silm_pipeline.py` also accepts explicit `--gauss_dll` / `--nbg_dll` / `--silm_dll` paths.
 
-After building, the resulting `.dll` (Windows) or `.so` (Linux) files will be in the `GPU_fit/` directory. The Python scripts automatically load the DLLs from `GPU_fit/` — `multi_fov_align.py` loads them silently with no file dialog, while `silm_pipeline.py` accepts explicit `--*_dll` paths.
-
-For detailed build instructions, GPU architecture selection, troubleshooting, and manual `nvcc` commands, see **[GPU_fit/BUILD.md](GPU_fit/BUILD.md)**.
+For GPU architecture selection, manual `nvcc` commands, and troubleshooting, see **[GPU_fit/BUILD.md](GPU_fit/BUILD.md)**.
 
 **Verify your build:**
-```bash
+```cmd
 cd GPU_fit
 python test_cuda_dlls.py
 ```
@@ -140,19 +169,19 @@ python test_cuda_dlls.py
 
 ### Step 1: Multi-FOV Alignment
 
-```bash
+```cmd
 python multi_fov_align.py
 ```
 
-1. A parameter dialog opens — set image dimensions, crop size, alignment interval, and transform mode
+1. A parameter dialog opens — set image dimensions, crop size, group size (frames per alignment group), camera/PSF parameters, rotation and scale toggles, and output options
 2. Select the input `.dat` file (raw binary uint16 image stack)
 3. Interactively adjust FOV centers using the OpenCV preview
-4. Choose save options and run alignment
+4. Tune per-FOV spot detection, then run alignment
 5. Outputs: aligned TIFF stacks, parameter CSV, spline curves, verification plots
 
 ### Step 2: Spot Detection
 
-```bash
+```cmd
 python silm_spot_detection.py
 ```
 
@@ -164,24 +193,32 @@ python silm_spot_detection.py
 
 ### Step 3: SiLM Pipeline
 
-```bash
+```cmd
 python silm_pipeline.py
 ```
 
 Or with command-line arguments:
 
-```bash
-python silm_pipeline.py \
-    --gauss_dll GPU_fit/silm_gauss_fit.dll \
-    --nbg_dll   GPU_fit/gaussfit_Nbg.dll \
-    --silm_dll  GPU_fit/silm_lse_zrange.dll \
-    --data_dir  path/to/detection_results \
-    --roi_sum   # optional: use ROI sum mode instead of N/bg DLL
+```cmd
+python silm_pipeline.py ^
+    --gauss_dll GPU_fit\silm_gauss_fit.dll ^
+    --nbg_dll   GPU_fit\gaussfit_Nbg.dll ^
+    --silm_dll  GPU_fit\silm_lse_zrange.dll ^
+    --data_dir  path\to\detection_results ^
+    --roi_sum ^
+    --n_z_starts 100
 ```
+
+| Flag | Meaning |
+|------|---------|
+| `--gauss_dll`, `--nbg_dll`, `--silm_dll` | Explicit DLL paths (otherwise auto-detected from `GPU_fit/`) |
+| `--data_dir` | Folder holding `detections.npy` and `rois_fov*.npy` from Step 2 |
+| `--roi_sum` | Use ROI sum mode (`N = Σ(patch − min)`) instead of the N/bg DLL |
+| `--n_z_starts` | Number of z multi-start points; `0` or `1` = single fit at the midpoint, `>=2` = spread starts and keep the global best (default 100) |
 
 ### Step 4: Visualization & Analysis
 
-```bash
+```cmd
 python silm_viewer.py
 ```
 
@@ -195,8 +232,9 @@ Load `.npy` result files and interactively explore the data with drift correctio
 - **ROI patches**: `rois_fovN.npy` with shape `(n_spots, roi_size, roi_size)`
 
 ### Output
-- **Aligned stacks**: `FOV*_spline_align.tif` (uint16 TIFF)
-- **Combined FOV**: `combined_sum.tif` (pixel-sum overlay)
+- **Aligned stacks**: `FOV*_spline_align.tif` (uint16 TIFF); optionally `FOV*_batch_aligned.tif`
+- **Combined FOV**: `combined_sum.tif` (pixel-sum overlay), plus `combined_sum_uint32.tif` and `combined_sum_norm16.tif`
+- **Point clouds**: `point_clouds.npz` (per-FOV localizations, for traceability)
 - **Parameters**: `align_params.csv`, `group_params.csv`
 - **Results**: `full_results.npy` (dict with all localization data), `full_results.csv`
 
@@ -226,6 +264,42 @@ Default optical parameters (λ = 639 nm):
 - `n_oxide = 1.456` (SiO₂)
 - `n_silicon = 3.856` (Si)
 - `d_oxide = 481 nm`
+
+## Project Structure
+
+```
+SiLM/
+├── multi_fov_align.py          # Step 1 — Multi-FOV GMM alignment (entry point)
+├── multi_fov_align_lib.py      # Transform backends, FOV selector, legacy pipeline
+├── silm_spot_detection.py      # Step 2 — Spot detection and ROI extraction
+├── silm_pipeline.py            # Step 3 — SiLM processing pipeline
+├── silm_viewer.py              # Step 4 — Interactive PyQt5 viewer
+├── requirements.txt            # Python dependencies
+├── README.md                   # This file
+├── LICENSE                     # MIT License
+├── CHANGELOG.md                # Version history
+├── pipeline_workflow.md        # Detailed workflow guide
+├── api_reference.md            # API documentation
+├── SiLM_Operation_Manual.pptx  # Operation manual (slides)
+├── GPU_fit/                    # CUDA sources, build script & pre-built DLLs
+│   ├── silm_gauss_fit.cu       # 2D Gaussian MLE CUDA kernel
+│   ├── gaussfit_Nbg.cu         # N/bg fitting CUDA kernel
+│   ├── silm_lse_zrange.cu      # SiLM z-fitting CUDA kernel
+│   ├── gmm_align.cu            # GMM point-cloud multi-FOV registration kernel
+│   ├── *.dll / *.lib / *.exp   # Pre-built binaries
+│   ├── compile.bat             # Windows build script
+│   ├── BUILD.md                # Detailed build instructions
+│   └── test_cuda_dlls.py       # DLL verification test
+├── public_SiLM/                # GUI for theoretical intensity curves & CRLB
+│   ├── SiLM_Field.py
+│   ├── lib/SGI.py
+│   ├── refractiveIndices/
+│   └── Manual for publicSiLM.pdf
+└── Old Version/                # Superseded v1 code, kept for reference only
+    ├── CUDA source codes/
+    ├── SiLM analysis Pipeline/
+    └── README.md
+```
 
 ## License
 
