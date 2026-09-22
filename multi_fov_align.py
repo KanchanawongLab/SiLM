@@ -2,7 +2,7 @@
 multi_fov_align.py — Point-Cloud (GMM) Multi-FOV Alignment (3/4 FOV)
 ========================================================================
 
-Fine alignment of 3 or 4 FOVs following the method in alignment.docx:
+Fine alignment of 3 or 4 FOVs:
 
   Coarse alignment  : manual circular-frame FOV centre selection + crop
                       (identical to multi_fov_align.py).
@@ -34,8 +34,8 @@ Workflow
   7.  Smooth-spline interpolate the group parameters to every frame (penalised
       smoothing spline, strength auto-scaled by the sequence's own noise level;
       set Smoothing = 0 for the classic exact cubic interpolation), then warp
-      FOV1/FOV3[/FOV4] with Spline interpolation using the inverse mapping
-      from alignment.docx.
+      FOV1/FOV3[/FOV4] with Spline interpolation using the exact inverse
+      mapping.
 
 Outputs (filenames identical to multi_fov_align.py)
 ---------------------------------------------------
@@ -57,6 +57,7 @@ import sys
 import ctypes
 from ctypes import POINTER, c_float, c_int
 import traceback
+import time
 
 import numpy as np
 import cv2
@@ -96,6 +97,136 @@ def _screen_scale():
 _SSCALE = _screen_scale()
 
 REF_IDX = 1  # FOV2 is the reference (0-based)
+
+
+# =============================================================================
+# Overall progress bar (console, single line, with percentage and ETA)
+# =============================================================================
+# (key, label, weight). The weights are the approximate share of the total
+# run time of each stage; tune them to your machine / data if the percentage
+# advances unevenly.
+PROGRESS_STAGES = [
+    ('fit',  'Detect+Fit',       0.45),
+    ('gmm',  'GMM registration', 0.10),
+    ('post', 'Outliers+Spline',  0.03),
+    ('warp', 'Warp+Save',        0.42),
+]
+
+
+def _hms(sec):
+    sec = int(max(sec, 0))
+    return f"{sec // 3600:d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
+
+
+class _BarAwareStream:
+    """stdout proxy: normal print() output is written above the progress bar
+    (the bar line is erased first and redrawn after every completed line)."""
+
+    def __init__(self, bar, stream):
+        self._bar = bar; self._stream = stream
+
+    def write(self, s):
+        if not s:
+            return 0
+        self._bar._clear()
+        n = self._stream.write(s)
+        if s.endswith('\n'):
+            self._bar._render(force=True)
+        return n
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, k):
+        return getattr(self._stream, k)
+
+
+class TotalProgress:
+    """One overall progress bar spanning several weighted stages.
+
+        with TotalProgress(PROGRESS_STAGES) as pb:
+            pb.begin('fit', n_units); ... pb.advance() ...
+            pb.begin('gmm', n_units); ...
+    """
+
+    def __init__(self, stages, bar_width=30, min_interval=0.25):
+        self.stages = list(stages)
+        self.keys = [s[0] for s in self.stages]
+        self.wsum = float(sum(s[2] for s in self.stages)) or 1.0
+        self.bar_width = bar_width
+        self.min_interval = min_interval
+        self.idx = -1; self.done_w = 0.0
+        self.total = 1; self.count = 0
+        self.t0 = None; self._last_t = 0.0
+        self._last_len = 0; self._visible = False
+        self._stream = None
+
+    # ---- context manager: install / remove the stdout proxy ----
+    def __enter__(self):
+        self._stream = sys.stdout
+        sys.stdout = _BarAwareStream(self, self._stream)
+        self.t0 = time.time()
+        return self
+
+    def __exit__(self, et, ev, tb):
+        if et is None:                       # completed normally -> 100 %
+            self.idx = len(self.stages) - 1
+            self.done_w = self.wsum - self.stages[-1][2]
+            self.count = self.total
+        self._render(force=True)
+        self._stream.write('\n'); self._stream.flush()
+        self._visible = False
+        sys.stdout = self._stream
+        return False
+
+    # ---- API ----
+    def begin(self, key, total):
+        i = self.keys.index(key)
+        self.done_w = float(sum(self.stages[j][2] for j in range(i)))
+        self.idx = i; self.total = max(int(total), 1); self.count = 0
+        self._render(force=True)
+
+    def advance(self, n=1):
+        self.count = min(self.count + n, self.total)
+        self._render()
+
+    def fraction(self):
+        if self.idx < 0:
+            return 0.0
+        w = self.stages[self.idx][2]
+        return min((self.done_w + w * self.count / self.total) / self.wsum, 1.0)
+
+    # ---- drawing ----
+    def _clear(self):
+        if self._visible and self._stream is not None:
+            self._stream.write('\r' + ' ' * self._last_len + '\r')
+            self._visible = False
+
+    def _render(self, force=False):
+        if self._stream is None or self.idx < 0:
+            return
+        now = time.time()
+        if not force and now - self._last_t < self.min_interval:
+            return
+        self._last_t = now
+        f = self.fraction()
+        nfill = int(round(f * self.bar_width))
+        bar = '#' * nfill + '-' * (self.bar_width - nfill)
+        el = now - self.t0
+        eta = _hms(el * (1.0 - f) / f) if f > 0.005 else '--:--:--'
+        label = self.stages[self.idx][1]
+        line = (f"[Total] {100.0 * f:5.1f}% |{bar}| "
+                f"{self.idx + 1}/{len(self.stages)} {label} "
+                f"{self.count}/{self.total}  elapsed {_hms(el)}  ETA ~{eta}")
+        self._stream.write('\r' + line.ljust(self._last_len))
+        self._stream.flush()
+        self._last_len = len(line); self._visible = True
+
+
+class _NullProgress:
+    """No-op stand-in used when no progress bar is active."""
+    def begin(self, key, total): pass
+    def advance(self, n=1): pass
 
 
 # =============================================================================
@@ -287,14 +418,15 @@ def _neg_gmm_val_grad(p, x1, y1, x0, y0, sx0, sy0, f=1.0):
 def gmm_align_cpu(ref_groups, mov_groups, enable_angle=True, enable_scale=True,
                   anneal_steps=(8.0, 4.0, 2.0, 1.0),
                   scale_lo=0.99, scale_hi=1.01, trans_lo=-4.0, trans_hi=4.0,
-                  angle_lo=-0.001745, angle_hi=0.001745):
+                  angle_lo=-0.001745, angle_hi=0.001745, progress=None):
     """
     scipy.optimize.minimize (L-BFGS-B, bounded, analytic gradient) fallback
     following alignment.docx.  Groups are solved sequentially and warm-started
     from the previous group (parameters drift smoothly in time).  All
     parameters are hard-bounded (dx,dy in [trans_lo,trans_hi], scale in
     [scale_lo,scale_hi], angle in [angle_lo,angle_hi]) to prevent the GMM
-    degeneracies.  Returns [G, 5].
+    degeneracies.  `progress(n)` (optional) is called once per solved group.
+    Returns [G, 5].
     """
     G = len(ref_groups)
     out = np.zeros((G, 5), np.float32)
@@ -310,6 +442,8 @@ def gmm_align_cpu(ref_groups, mov_groups, enable_angle=True, enable_scale=True,
         x1, y1 = [np.asarray(a, np.float64) for a in mov_groups[g]]
         if len(x0) < 3 or len(x1) < 3:
             out[g] = prev if prev is not None else [0, 0, 1, 1, 0]
+            if progress is not None:
+                progress(1)
             continue
         cen = _clip_init(np.array([x0.mean() - x1.mean(), y0.mean() - y1.mean(),
                                    1.0, 1.0, 0.0]))
@@ -338,6 +472,8 @@ def gmm_align_cpu(ref_groups, mov_groups, enable_angle=True, enable_scale=True,
             p[2] = 1.0; p[3] = 1.0
         out[g] = p
         prev = p.copy()
+        if progress is not None:
+            progress(1)
     return out
 
 
@@ -485,7 +621,7 @@ class ParameterDialog:
         f = ttk.Frame(self.root, padding=14)
         f.pack(fill='both', expand=True)
         R = 0
-        ttk.Label(f, text="Point-Cloud (GMM) Alignment — alignment.docx method",
+        ttk.Label(f, text="Point-Cloud (GMM) Alignment",
                   font=('Arial', 12, 'bold')).grid(row=R, column=0, columnspan=4, pady=(0, 8)); R += 1
 
         ttk.Label(f, text="Image", font=('Arial', 10, 'bold')).grid(
@@ -767,6 +903,7 @@ class GMMAlignPipeline:
         self.group_counts = {}   # {mov_idx: [G,2] (n_ref, n_mov) per group}
         self.group_bad = {}      # {mov_idx: [G,5] bool outlier flags}
         self.group_raw = {}      # {mov_idx: [G,5] parameters before repair}
+        self.pb = _NullProgress()  # overall progress bar (set in run())
 
     # ---- I/O ----
     def _select(self):
@@ -900,7 +1037,6 @@ class GMMAlignPipeline:
             for s0 in range(0, self.ch, self.batch):
                 s1 = min(s0 + self.batch, self.ch); act = s1 - s0
                 block = self._read_block(fh, s0, act)
-                print(f"  frames {s1}/{self.ch}", end='\r')
                 for i in range(self.num_fovs):
                     cfg = self.det_cfg[i]
                     bs, thr, md = cfg['box_size'], cfg['threshold'], cfg['min_distance']
@@ -911,6 +1047,7 @@ class GMMAlignPipeline:
                         means = ph[:, y0:y1 + 1, x0:x1 + 1].mean(axis=(1, 2))
                         ph = np.maximum(ph - means[:, None, None], 0.0)
                     for li in range(act):
+                        self.pb.advance()
                         fi = s0 + li
                         frame = ph[li]
                         coords = detect_spots_single_frame(frame, bs, thr, min_distance=md)
@@ -980,19 +1117,20 @@ class GMMAlignPipeline:
                         ref_groups, mov_groups, n_iters=self.p['gmm_iters'],
                         enable_angle=self.p['enable_angle'], enable_scale=self.p['enable_scale'],
                         anneal0=self.p['anneal0'], **bnd)
+                    self.pb.advance(G)          # one DLL call solves all groups
                 except Exception as e:
                     print(f"  [gmm] GPU failed ({e}); using CPU fallback for FOV{mi+1}")
                     params = gmm_align_cpu(ref_groups, mov_groups,
-                                           self.p['enable_angle'], self.p['enable_scale'], **bnd)
+                                           self.p['enable_angle'], self.p['enable_scale'],
+                                           progress=self.pb.advance, **bnd)
             else:
                 params = gmm_align_cpu(ref_groups, mov_groups,
-                                       self.p['enable_angle'], self.p['enable_scale'], **bnd)
+                                       self.p['enable_angle'], self.p['enable_scale'],
+                                       progress=self.pb.advance, **bnd)
             self.group_params[mi] = params
             med = np.median(params, axis=0)
             print(f"  FOV{mi+1}->FOV{REF_IDX+1}: median dx={med[0]:.2f} dy={med[1]:.2f} "
                   f"xs={med[2]:.4f} ys={med[3]:.4f} ang={np.degrees(med[4]):.3f} deg")
-        self._fix_outliers()
-        self._save_group_csv()
 
     # ---- outlier rejection ----
     def _fix_outliers(self):
@@ -1203,7 +1341,6 @@ class GMMAlignPipeline:
             for s0 in range(0, self.ch, self.batch):
                 s1 = min(s0 + self.batch, self.ch); act = s1 - s0
                 block = self._read_block(fh, s0, act)
-                print(f"  frames {s1}/{self.ch}", end='\r')
                 for i in range(self.num_fovs):
                     ys, ye, xs, xe = self.crop_regions[i]
                     crop_block = np.ascontiguousarray(block[:, ys:ye, xs:xe])  # uint16 (act,cs,cs)
@@ -1217,6 +1354,7 @@ class GMMAlignPipeline:
                         for li in range(act):
                             fi = s0 + li
                             dx, dy, sx, sy, a = self.frame_params[i][fi]
+                            self.pb.advance()
                             aligned[li] = warp_fov_doc(crop_block[li],
                                 dict(dx=dx, dy=dy, x_scale=sx, y_scale=sy, angle=a), order=5)
                             if baligned is not None:
@@ -1241,7 +1379,6 @@ class GMMAlignPipeline:
             writers[i].close()
             if bwriters:
                 bwriters[i].close()
-        print()
         for i in range(self.num_fovs):
             print(f"  FOV{i+1}_spline_align.tif  ({self.ch}, {cs}, {cs})")
 
@@ -1258,7 +1395,7 @@ class GMMAlignPipeline:
                              norm, photometric='minisblack', bigtiff=bt)
         del comb
         print("  combined_sum saved")
-        self._verify(verify_frames, rf)
+        return verify_frames, rf
 
     def _verify(self, frames, rf):
         # ---- one separate figure per FOV (aligned random frame) ----
@@ -1306,7 +1443,7 @@ class GMMAlignPipeline:
     # ---- run ----
     def run(self):
         print("=" * 60)
-        print("  Multi-FOV Alignment — Point-Cloud GMM (alignment.docx)")
+        print("  Multi-FOV Alignment — Point-Cloud GMM")
         print("=" * 60)
         if not self._select():
             return print("Cancelled.")
@@ -1315,10 +1452,28 @@ class GMMAlignPipeline:
         self._interactive_fov()
         if not self._detect():
             return print("Cancelled during detection.")
-        self._fit_clouds()
-        self._register()
-        self._spline()
-        self._warp_save()
+        # ---- long, non-interactive part: one overall progress bar ----
+        n_groups = -(-self.ch // self.every)
+        n_mov = len(self.mov_indices)
+        with TotalProgress(PROGRESS_STAGES) as pb:
+            self.pb = pb
+            try:
+                pb.begin('fit', self.ch * self.num_fovs)
+                self._fit_clouds()
+                pb.begin('gmm', n_groups * n_mov)
+                self._register()
+                pb.begin('post', 2)
+                self._fix_outliers()
+                self._save_group_csv()
+                pb.advance()
+                self._spline()
+                pb.advance()
+                pb.begin('warp', self.ch * n_mov)
+                verify_frames, rf = self._warp_save()
+            finally:
+                self.pb = _NullProgress()
+        # verification figures are shown after the bar has finished
+        self._verify(verify_frames, rf)
         print("\n" + "=" * 60 + "\n  Done!\n" + "=" * 60)
 
 
