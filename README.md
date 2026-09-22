@@ -8,9 +8,9 @@ A comprehensive Python toolkit for **Silicon-assisted Interferometric Localizati
 
 This toolkit implements a complete workflow for SiLM-based 3D super-resolution imaging:
 
-1. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images via GMM point-cloud alignment
-2. **Spot Detection** — Automated single-molecule spot detection with interactive parameter tuning
-3. **SiLM Pipeline** — Gaussian MLE fitting, per-FOV photon estimation, and SiLM z-axis localization via LSE
+1. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images via Gaussian-Mixture-Model (GMM) point-cloud alignment
+2. **Peak Detection** — Automated single-molecule peak detection with interactive parameter tuning
+3. **SiLM Pipeline** — Gaussian-based localization analysis, per-FOV photon estimation, and SiLM z-axis localization via LSE
 4. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
 
 ## Quick Start
@@ -28,7 +28,7 @@ pip install -r requirements.txt
 cd GPU_fit
 compile.bat
 
-:: 3 — check that the GPU side is working
+:: 3 — check that the GPU is working
 python test_cuda_dlls.py
 
 :: 4 — run the pipeline, one step at a time
@@ -179,7 +179,7 @@ python multi_fov_align.py
 4. Tune per-FOV spot detection, then run alignment
 5. Outputs: aligned TIFF stacks, parameter CSV, spline curves, verification plots
 
-### Step 2: Spot Detection
+### Step 2: Single-molecule peak detection
 
 ```cmd
 python silm_spot_detection.py
@@ -313,12 +313,13 @@ If you use this toolkit in your research, please cite:
 @software{silm_toolkit,
   title={Chip-Based 3D Interferometric Nanoscopy},
   url={https://github.com/KanchanawongLab/SiLM},
-  year={2025}
+  year={2026}
 }
 ```
 
 ## Acknowledgments
 
-- SiLM methodology based on Fresnel optics for TE-polarized standing wave interference
-- Spot detection algorithm inspired by the [Picasso](https://github.com/jungmannlab/picasso) framework
-- RCC drift correction based on redundant cross-correlation methods
+- SiLM methodology based on Fresnel optics for TE-polarized standing wave interference, inspired by VIA-FLIC method developed by Steve Boxer, Stanford University; and SAIM developed by Matthew Paszek (Cornell) and Valerie Weaver (UCSF).
+- 3-phase interferometric analysis is inspired by iPALM, developed by Harald Hess and Gleb Shtengel, HHMI Janelia Research Campus.
+- Spot detection algorithm is inspired by the Picasso framework developed by Ralph Jungmann, Max Planck Institute of Biochemistry [Picasso](https://github.com/jungmannlab/picasso) 
+- RCC drift correction based on redundant cross-correlation methods from Bo Huang group, UCSF [Wang ]
