@@ -3,7 +3,12 @@
 A comprehensive Python toolkit for **Silicon-assisted Interferometric Localization Microscopy (SiLM)** analysis. 
 This pipeline provides: 
 1. GUI-driven interface for visualizing surface-generated structured illumination field above Si/SiO2 substrate (silm_field_simulator.py)
+see: SiLM_Field_Simulator_Manual.pdf
 2. GUI-driven interface for end-to-end processing from multi-FOV image alignment to 3D super-resolution localization. 
+see: SiLM_Field_Simulator_Manual.pdf
+
+For sample data: https://zenodo.org/records/22985803
+
 
 ---
 
