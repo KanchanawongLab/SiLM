@@ -1,6 +1,9 @@
 # SiLM Toolkit
 
-A comprehensive Python toolkit for **Silicon-assisted Interferometric Localization Microscopy (SiLM)** analysis. This pipeline provides end-to-end processing from multi-FOV image alignment to 3D super-resolution localization.
+A comprehensive Python toolkit for **Silicon-assisted Interferometric Localization Microscopy (SiLM)** analysis. 
+This pipeline provides: 
+1. GUI-driven interface for visualizing surface-generated structured illumination field above Si/SiO2 substrate (silm_field_simulator.py)
+2. GUI-driven interface for end-to-end processing from multi-FOV image alignment to 3D super-resolution localization. 
 
 ---
 
@@ -8,10 +11,11 @@ A comprehensive Python toolkit for **Silicon-assisted Interferometric Localizati
 
 This toolkit implements a complete workflow for SiLM-based 3D super-resolution imaging:
 
-1. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images via Gaussian-Mixture-Model (GMM) point-cloud alignment
-2. **Peak Detection** — Automated single-molecule peak detection with interactive parameter tuning
-3. **SiLM Pipeline** — Gaussian-based localization analysis, per-FOV photon estimation, and SiLM z-axis localization via LSE
-4. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
+1. **SiLM Field Simulator** — GUI-driven tool for visualizing structured illumination field as a function of experimental parameters
+2. **Multi-FOV Alignment** — Sub-pixel registration of 3 or 4 field-of-view images via Gaussian-Mixture-Model (GMM) point-cloud alignment
+3. **Peak Detection** — Automated single-molecule peak detection with interactive parameter tuning
+4. **SiLM Pipeline** — Gaussian-based localization analysis, per-FOV photon estimation, and SiLM z-axis localization via LSE
+5. **Multi-Dataset Viewer** — Interactive visualization with RCC drift correction, CUDA-accelerated z-refitting, and cross-section analysis
 
 ## Quick Start
 
@@ -31,7 +35,10 @@ compile.bat
 :: 3 — check that the GPU is working
 python test_cuda_dlls.py
 
-:: 4 — run the pipeline, one step at a time
+:: 4 — Structured illumination field visualization: run the Field simulator
+python silm_field_simulator.py
+
+:: 5 — Processing: run the pipeline, one step at a time
 cd ..
 python multi_fov_align.py
 python silm_spot_detection.py
@@ -109,6 +116,15 @@ PyQt5-based interactive viewer for multi-dataset SiLM results.
 - Lasso selection for point deletion, refitting, and inspection
 - Z-range filtering and photon-based filtering
 - Comprehensive save with all original data fields preserved
+
+### `silm_field_simulator.py`
+PyQt5-based interactive viewer for SiLM structured illumination field.
+
+**Key features:**
+- Simulate structured illumination field as a function of experimental parameters
+- Calculate Simplified CRLBz as proxy for axial imaging precision
+- Calculate structured illumination fields for user-specified sets of multiple angles
+
 
 ## Installation
 
@@ -265,42 +281,6 @@ Default optical parameters (λ = 639 nm):
 - `n_silicon = 3.856` (Si)
 - `d_oxide = 481 nm`
 
-## Project Structure
-
-```
-SiLM/
-├── multi_fov_align.py          # Step 1 — Multi-FOV GMM alignment (entry point)
-├── multi_fov_align_lib.py      # Transform backends, FOV selector, legacy pipeline
-├── silm_spot_detection.py      # Step 2 — Spot detection and ROI extraction
-├── silm_pipeline.py            # Step 3 — SiLM processing pipeline
-├── silm_viewer.py              # Step 4 — Interactive PyQt5 viewer
-├── requirements.txt            # Python dependencies
-├── README.md                   # This file
-├── LICENSE                     # MIT License
-├── CHANGELOG.md                # Version history
-├── pipeline_workflow.md        # Detailed workflow guide
-├── api_reference.md            # API documentation
-├── SiLM_Operation_Manual.pptx  # Operation manual (slides)
-├── GPU_fit/                    # CUDA sources, build script & pre-built DLLs
-│   ├── silm_gauss_fit.cu       # 2D Gaussian MLE CUDA kernel
-│   ├── gaussfit_Nbg.cu         # N/bg fitting CUDA kernel
-│   ├── silm_lse_zrange.cu      # SiLM z-fitting CUDA kernel
-│   ├── gmm_align.cu            # GMM point-cloud multi-FOV registration kernel
-│   ├── *.dll / *.lib / *.exp   # Pre-built binaries
-│   ├── compile.bat             # Windows build script
-│   ├── BUILD.md                # Detailed build instructions
-│   └── test_cuda_dlls.py       # DLL verification test
-├── public_SiLM/                # GUI for theoretical intensity curves & CRLB
-│   ├── SiLM_Field.py
-│   ├── lib/SGI.py
-│   ├── refractiveIndices/
-│   └── Manual for publicSiLM.pdf
-└── Old Version/                # Superseded v1 code, kept for reference only
-    ├── CUDA source codes/
-    ├── SiLM analysis Pipeline/
-    └── README.md
-```
-
 ## License
 
 This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
@@ -322,4 +302,4 @@ If you use this toolkit in your research, please cite:
 - SiLM methodology based on Fresnel optics for TE-polarized standing wave interference, inspired by VIA-FLIC method developed by Steve Boxer, Stanford University; and SAIM developed by Matthew Paszek (Cornell) and Valerie Weaver (UCSF).
 - 3-phase interferometric analysis is inspired by iPALM, developed by Harald Hess and Gleb Shtengel, HHMI Janelia Research Campus.
 - Spot detection algorithm is inspired by the Picasso framework developed by Ralph Jungmann, Max Planck Institute of Biochemistry [Picasso](https://github.com/jungmannlab/picasso) 
-- RCC drift correction based on redundant cross-correlation methods from Bo Huang group, UCSF [Wang ]
+- RCC drift correction based on redundant cross-correlation methods from Bo Huang group, UCSF [Wang et al. Optics Express 2014]
