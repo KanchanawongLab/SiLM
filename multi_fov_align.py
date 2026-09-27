@@ -15,7 +15,7 @@ Workflow
   3.  Per-FOV spot detection — ONE FOV AT A TIME, with a background-region
       subtraction (draw a region; per-frame region mean is subtracted) and
       live slider tuning.  You can go BACK to the previous FOV to re-detect.
-  4.  Crop the detected spots and call the CUDA MLE Gaussian fit DLL
+  4.  Crop the detected spots and call the CUDA Gaussian fit DLL
       (silm_gauss_fit.dll) to obtain the (x, y, sigma_x, sigma_y) of every
       spot in every FOV  ->  per-FOV 2-D point clouds.
   5.  Split every FOV into 200-frame (configurable) point-cloud groups
@@ -658,7 +658,7 @@ class ParameterDialog:
         self.v_qe = self._row(f, R, "QE:", 1.0); self.v_sens = self._row2(f, R, "Sensitivity:", 15.13); R += 1
 
         ttk.Separator(f, orient='horizontal').grid(row=R, column=0, columnspan=4, sticky='ew', pady=6); R += 1
-        ttk.Label(f, text="Gaussian MLE fit (silm_gauss_fit.dll)",
+        ttk.Label(f, text="Gaussian Localization Analysis (silm_gauss_fit.dll)",
                   font=('Arial', 10, 'bold')).grid(row=R, column=0, columnspan=4, sticky='w'); R += 1
         self.v_psf = self._row(f, R, "PSF sigma init:", 1.3); self.v_fititer = self._row2(f, R, "Fit iters:", 200); R += 1
         self.v_smin = self._row(f, R, "sigma min (px):", 0.6); self.v_smax = self._row2(f, R, "sigma max (px):", 5.0); R += 1
