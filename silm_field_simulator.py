@@ -162,36 +162,36 @@ def silm_reflection_terms(*, wavelength, dox, thetabarray_deg, nbuffer, nspacer,
         zfact[i] = 4 * math.pi * nbuffer * np.cos(thetab) / wavelength
     return absrTE, anglerTE, zfact
 
+def crlb_z(*, wavelength=488, dox=500, thetabarray_deg=(16, 36, 48), nbuffer=1.34, nspacer=1.48,
+           nsi=4.4, Nph=1000, Omega=500, z=50):
+    """Simplified CRLB on z (nm), Supplementary Eq. S10.
 
-def crlb_z(*, wavelength=488, dox=500, sqrt=True, thetabarray_deg=(16, 36, 48), nbuffer=1.34, nspacer=1.48,
-           nsi=4.4, Isig=10, background=1, z=50):
-    """Simplified Cramer-Rao lower bound on (z, offset, amplitude) from a multi-angle SiLM measurement."""
+    Nph is the total signal photons summed over all K channels; each channel
+    receives the fraction beta_m = E_m / sum(E_m) (Eq. S4). Omega is the total
+    background photons per channel, summed over the spot. Nph and
+    Omega are treated as known (1/sqrt(Gamma_zz), as in Eq. S9/S10). 
+    """
+    thetabarray_deg = np.asarray(thetabarray_deg, dtype=float)
     absrTE, anglerTE, zfact = silm_reflection_terms(
-        wavelength=wavelength, dox=dox, thetabarray_deg=np.asarray(thetabarray_deg, dtype=float),
+        wavelength=wavelength, dox=dox, thetabarray_deg=thetabarray_deg,
         nbuffer=nbuffer, nspacer=nspacer, nsi=nsi)
-    a = ((-8 * Isig * absrTE * math.pi * nbuffer * np.cos(np.deg2rad(thetabarray_deg))) / wavelength) * np.sin(
-        anglerTE + zfact * z)
-    b = 1 + absrTE ** 2 + 2 * absrTE * np.cos(zfact * z + anglerTE)
-    c = np.ones_like(b)
-    I = Isig * (1 + absrTE ** 2 + 2 * absrTE * np.cos(zfact * z + anglerTE)) + background
-    F = np.array([
-        [np.sum(a * a / I), np.sum(a * b / I), np.sum(a * c / I)],
-        [np.sum(a * b / I), np.sum(b * b / I), np.sum(b * c / I)],
-        [np.sum(a * c / I), np.sum(b * c / I), np.sum(c * c / I)],
-    ])
-    Finv = np.linalg.inv(F)
-    diag = np.diag(Finv)
-    return np.sqrt(diag) if sqrt else diag
+    phase = zfact * z + anglerTE
+    E = 1 + absrTE ** 2 + 2 * absrTE * np.cos(phase)       # excitation per channel
+    dE = -2 * absrTE * zfact * np.sin(phase)                # dE/dz
+    S, dS = np.sum(E), np.sum(dE)
+    beta = E / S                                            # Eq. S4
+    dbeta = dE / S - E * dS / S ** 2                        # d(beta)/dz
+    I = Nph * beta + Omega                                  # Eq. S3, summed over pixels
+    dIdz = Nph * dbeta
+    return 1.0 / np.sqrt(np.sum(dIdz ** 2 / I))          # Eq. S10
 
 
-def crlb_z_curve(*, PSNR, z_values, background, wavelength, dox, thetabarray_deg, nbuffer, nspacer, nsi):
-    """Simplified CRLB on z (nm) evaluated over an array of z positions."""
+def crlb_z_curve(*, Nph, Omega, z_values, wavelength, dox, thetabarray_deg, nbuffer, nspacer, nsi):
+    """Simplified CRLB on z (nm), Eq. S10, evaluated over an array of z positions."""
     z_values = np.asarray(z_values, dtype=float)
-    results = np.zeros(z_values.size)
-    for j, zz in enumerate(z_values):
-        cz, _, _ = crlb_z(sqrt=True, Isig=background * PSNR, background=background, z=zz, wavelength=wavelength,
-                           dox=dox, thetabarray_deg=thetabarray_deg, nbuffer=nbuffer, nspacer=nspacer, nsi=nsi)
-        results[j] = cz
+    results = np.array([crlb_z(Nph=Nph, Omega=Omega, z=zz, wavelength=wavelength, dox=dox,
+                               thetabarray_deg=thetabarray_deg, nbuffer=nbuffer, nspacer=nspacer,
+                               nsi=nsi) for zz in z_values])
     return z_values, results
 
 
@@ -414,8 +414,8 @@ MATPLOTLIB_CTABLE = ['gnuplot', 'gnuplot2', 'nipy_spectral', 'gist_ncar', 'gist_
 PLOT_OPTION = ['Main plot only', 'Extra']
 
 DEFAULT_PARAMETERS = {
-    "Excitation Wavelength": 642.0, "SiO2 Thickness": 500.0, "SiO2 refractive index": 1.46310,
-    "Si refractive index": 4.367, "Buffer refractive index": 1.3404, "Glass Index": 1.515,
+    "Excitation Wavelength": 640.0, "SiO2 Thickness": 500.0, "SiO2 refractive index": 1.4568,
+    "Si refractive index": 3.8696, "Buffer refractive index": 1.331, "Glass Index": 1.515,
     "Maximum Incidence Angle": 52.0, "Incidence Angle Interval": 1.0,
     "Maximum Z": 250, "Z Interval": 1.0,
 }
@@ -593,10 +593,11 @@ class SilmFieldSimulator(QtWidgets.QMainWindow):
         vbox.addSpacing(20)
 
         form = QtWidgets.QFormLayout()
-        self.IsigLineEdit = QtWidgets.QLineEdit('100')
-        form.addRow("I-sig (Photons):", self.IsigLineEdit)
-        self.bLineEdit = QtWidgets.QLineEdit('10')
-        form.addRow("Background (Photons/pixel/channel):", self.bLineEdit)
+        self.IsigLineEdit = QtWidgets.QLineEdit('1000')
+        form.addRow("N_ph (total signal photons):", self.IsigLineEdit)
+        
+        self.bLineEdit = QtWidgets.QLineEdit('500')
+        form.addRow("Omega (bg photons/channel, summed):", self.bLineEdit)
         vbox.addLayout(form)
 
         vbox.addSpacing(20)
@@ -901,24 +902,24 @@ class SilmFieldSimulator(QtWidgets.QMainWindow):
             bval = [int(_) for _ in self.bLineEdit.text().split(',')]
         except ValueError:
             QtWidgets.QMessageBox.warning(self, 'Invalid input',
-                                          'I-sig and background must be comma-separated integers.')
+                                          'N-ph and background must be comma-separated integers.')
             return
         if len(Ival) != len(bval):
             QtWidgets.QMessageBox.warning(
                 self, 'Input mismatch',
-                'I-sig and background must have the same number of comma-separated values.')
+                'N-ph and background must have the same number of comma-separated values.')
             return
 
         zarray = np.linspace(0, self.maximumZ, num=int(self.maximumZ / self.zInterval) + 1)
         figure, axes = plt.subplots(1, 1)
         for i, b in zip(Ival, bval):
-            _z, results = crlb_z_curve(PSNR=i / b, z_values=zarray, background=b, wavelength=self.wavelength,
+            _z, results = crlb_z_curve(Nph=i, Omega= b, z_values=zarray, wavelength=self.wavelength,
                                        dox=self.spacerthickness, thetabarray_deg=angles, nbuffer=self.nbuffer,
                                        nspacer=self.nspacer, nsi=self.nsi)
-            axes.plot(_z, results, label='I=%d, b=%d' % (i, b))
+            axes.plot(_z, results, label='N=%d, $\\Omega$=%d' % (i, b))
         axes.set_xlim(0, np.max(zarray))
         axes.set_xlabel('Z(nm)')
-        axes.set_ylabel('CRLB-z (nm)')
+        axes.set_ylabel('sqrt(CRLB-z) (nm)')
         axes.legend()
         plt.show()
 
