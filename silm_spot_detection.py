@@ -13,6 +13,14 @@ Workflow:
 
 ★ Auto-detects FOV4_spline_align.tif existence, compatible with 3 or 4 FOVs
 
+Output (in <folder>/detection_results/):
+  detections.npy          [frame, x, y]  (all detections)
+  rois_fovN.npy           full ROI stack per FOV  (PRIMARY output, no size limit)
+  rois_fovN.tif           full ROI stack as TIFF, only if n_rois <= TIFF_MAX_ROIS
+  rois_fovN_firstK.tif    otherwise: TIFF preview of the first K ROIs (BigTIFF)
+  params.json             parameters for traceability
+  preview.png             quick summary figure
+
 Coordinate convention (output detections matrix):
   Columns: [frame, x, y]
   - x = column index (horizontal, 0 = left edge, increases rightward)
@@ -28,6 +36,8 @@ Dependencies:
 
 import os
 import sys
+import gc
+import json
 import numpy as np
 import tifffile
 from scipy import ndimage
@@ -36,6 +46,17 @@ import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider, Button, TextBox, RectangleSelector
 from matplotlib.patches import Rectangle
+
+
+# ---------------------------------------------------------------------------
+# Output settings
+# ---------------------------------------------------------------------------
+# Maximum number of ROIs written to TIFF. Above this, only a preview TIFF of
+# the first TIFF_MAX_ROIS ROIs is written (the full data is always in .npy).
+# A TIFF with millions of pages is extremely slow to write and practically
+# unusable in ImageJ/Fiji. Set to None to always write the full TIFF
+# (BigTIFF; can be many GB and take a long time).
+TIFF_MAX_ROIS = 100_000
 
 
 def _screen_scale():
@@ -441,6 +462,16 @@ def _per_frame_region_means(stack, region):
         return None
     x0, y0, x1, y1 = region
     return stack[:, y0:y1 + 1, x0:x1 + 1].mean(axis=(1, 2)).astype(np.float32)
+
+
+def _subtract_offset_inplace(stack, offsets):
+    """
+    Subtract a per-frame offset from a 3-D stack IN PLACE and clip < 0 to 0.
+    Avoids allocating a second full-size copy of the stack.
+    """
+    stack -= offsets[:, None, None]
+    np.maximum(stack, 0.0, out=stack)
+    return stack
 
 
 # ==========================================================================
@@ -869,7 +900,8 @@ def detect_all_frames(fov_sum, box_size, threshold, min_distance=None):
             all_det.append(np.hstack([fc, coords]))
     detections = (np.vstack(all_det) if all_det
                   else np.empty((0, 3), dtype=np.float32))
-    print(f"  Total detections: {len(detections)}")
+    print(f"  Total detections: {len(detections)}  "
+          f"(≈ {len(detections) / max(n_frames, 1):.1f} per frame)")
     return detections
 
 
@@ -889,6 +921,40 @@ def crop_rois(stack, detections, box_size):
         dx1 = box_size - ((ix + half + 1) - sx1)
         rois[i, dy0:dy1, dx0:dx1] = stack[f, sy0:sy1, sx0:sx1]
     return rois
+
+
+# ---------- Save ROI TIFF safely ----------
+def save_rois_tiff(out_dir, key, rois, max_rois=TIFF_MAX_ROIS):
+    """
+    Write ROIs to TIFF without ever crashing the pipeline.
+
+    - Always uses BigTIFF (no 4 GB limit).
+    - If len(rois) > max_rois, writes only the first `max_rois` ROIs as a
+      preview file named rois_<key>_first<max_rois>.tif. The full data is in
+      the .npy file.
+    - Any error is caught and reported; the .npy output is unaffected.
+    """
+    tag = key.lower()
+    n = len(rois)
+    if n == 0:
+        print(f"  [Note] {key}: no ROIs — TIFF skipped.")
+        return None
+    try:
+        if max_rois is None or n <= max_rois:
+            tif_path = os.path.join(out_dir, f"rois_{tag}.tif")
+            tifffile.imwrite(tif_path, rois, bigtiff=True)
+            print(f"  {key}: TIFF written ({n} ROIs) → {os.path.basename(tif_path)}")
+        else:
+            tif_path = os.path.join(out_dir, f"rois_{tag}_first{max_rois}.tif")
+            tifffile.imwrite(tif_path, rois[:max_rois], bigtiff=True)
+            print(f"  {key}: {n} ROIs — TIFF preview contains only the first "
+                  f"{max_rois} → {os.path.basename(tif_path)}  "
+                  f"(full data: rois_{tag}.npy)")
+        return tif_path
+    except Exception as e:
+        print(f"  [Warning] Could not write TIFF for {key}: {e}  "
+              f"(.npy was saved)")
+        return None
 
 
 # ==========================================================================
@@ -927,20 +993,24 @@ def main():
     # In "region" mode we don't subtract a fixed baseline here — the per-frame
     # region mean (computed in the photon domain after the user draws a region)
     # will be subtracted later instead. We also defer the negative clip until
-    # after the region-mean subtraction so the region mean is computed on the
-    # un-clipped photon image.
+    # after the region-mean subtraction.
+    # Raw ADU stacks are freed one by one to reduce peak memory.
     fov_photons = {}
-    if baseline_mode == "fixed":
-        for key in fov_keys:
+    for key in fov_keys:
+        if baseline_mode == "fixed":
             fov_photons[key] = convert_to_photons(fov_dict[key], sens, bl, emg, qe,
-                                                   clip_negative=True)
-    else:
-        for key in fov_keys:
+                                                  clip_negative=True)
+        else:
             fov_photons[key] = convert_to_photons(fov_dict[key], sens, 0.0, emg, qe,
-                                                   clip_negative=False)
+                                                  clip_negative=False)
+        del fov_dict[key]          # ★ free raw stack as soon as it's converted
+        gc.collect()
+    del fov_dict
 
-    # Sum all FOVs (in photon domain)
-    fov_sum = sum(fov_photons[key] for key in fov_keys).astype(np.float32)
+    # Sum all FOVs (in photon domain) — accumulate in place to save memory
+    fov_sum = fov_photons[fov_keys[0]].copy()
+    for key in fov_keys[1:]:
+        fov_sum += fov_photons[key]
 
     nf, hh, ww = fov_sum.shape
     print(f"  FOV_sum ({num_fovs} FOV): frames={nf}, H={hh}, W={ww}")
@@ -954,24 +1024,18 @@ def main():
 
     # If region mode + region drawn: subtract per-frame region mean from
     # fov_sum (used for detection) AND from each FOV stack (used for ROI crop).
-    # Negative values after subtraction are clipped to 0 (photons can't be < 0).
-    # This keeps the per-FOV ROIs consistent with what the detector saw.
+    # Negative values after subtraction are clipped to 0 (done in place).
     if baseline_mode == "region" and region is not None:
         region = _normalize_region(region, hh, ww)
         print(f"  Region: x∈[{region[0]}, {region[2]}], "
               f"y∈[{region[1]}, {region[3]}]  → subtracting per-frame mean")
 
-        # fov_sum (used by the detector)
         sum_means = _per_frame_region_means(fov_sum, region)
-        fov_sum = fov_sum - sum_means[:, None, None]
-        np.maximum(fov_sum, 0.0, out=fov_sum)            # ★ clip negative → 0
+        _subtract_offset_inplace(fov_sum, sum_means)
 
-        # each FOV (used for ROI cropping)
         for key in fov_keys:
             means = _per_frame_region_means(fov_photons[key], region)
-            fov_photons[key] = fov_photons[key] - means[:, None, None]
-            np.maximum(fov_photons[key], 0.0,
-                       out=fov_photons[key])              # ★ clip negative → 0
+            _subtract_offset_inplace(fov_photons[key], means)
             print(f"    {key}: region-mean range "
                   f"[{means.min():.2f}, {means.max():.2f}]  → clipped ≥ 0")
     elif baseline_mode == "region":
@@ -980,33 +1044,42 @@ def main():
 
     print("  Running detection on all frames ...")
     detections = detect_all_frames(fov_sum, box_size, threshold,
-                                    min_distance=min_distance)
+                                   min_distance=min_distance)
+    del fov_sum
+    gc.collect()
 
     print(f"\n  detections.shape = {detections.shape}")
     print("  Columns: [frame, x(col), y(row)]  —  origin top-left, image[y,x]")
 
-    # Crop ROIs for each FOV
-    print(f"\n  Cropping ROIs ({roi_size}×{roi_size}) ...")
-    roi_dict = {}
-    for key in fov_keys:
-        roi_dict[key] = crop_rois(fov_photons[key], detections, roi_size)
-    for key in fov_keys:
-        print(f"  ROI {key}: {roi_dict[key].shape}")
-
-    # Save
+    # Output folder — create now and save detections immediately
     out = os.path.join(folder, "detection_results")
     os.makedirs(out, exist_ok=True)
     np.save(os.path.join(out, "detections.npy"), detections)
+    print(f"  Saved detections.npy → {out}")
+
+    # Crop ROIs per FOV → save .npy immediately → free the photon stack
+    print(f"\n  Cropping ROIs ({roi_size}×{roi_size}) ...")
+    roi_dict = {}
     for key in fov_keys:
-        tag = key.lower()
-        np.save(os.path.join(out, f"rois_{tag}.npy"), roi_dict[key])
-        tifffile.imwrite(os.path.join(out, f"rois_{tag}.tif"), roi_dict[key])
+        rois = crop_rois(fov_photons[key], detections, roi_size)
+        np.save(os.path.join(out, f"rois_{key.lower()}.npy"), rois)
+        print(f"  ROI {key}: {rois.shape}  → rois_{key.lower()}.npy saved")
+        roi_dict[key] = rois
+        del fov_photons[key]       # ★ photon stack no longer needed
+        gc.collect()
+
+    # TIFF export (safe: BigTIFF + preview subset for huge stacks)
+    print("\n  Writing TIFF files ...")
+    for key in fov_keys:
+        save_rois_tiff(out, key, roi_dict[key], TIFF_MAX_ROIS)
 
     # Save baseline-mode metadata for traceability
     meta = {
         "baseline_mode": baseline_mode,
         "fixed_baseline": float(bl) if baseline_mode == "fixed" else None,
-        "region": list(region) if (baseline_mode == "region" and region is not None) else None,
+        "region": (list(region)
+                   if (baseline_mode == "region" and region is not None)
+                   else None),
         "box_size": int(box_size),
         "min_distance": int(min_distance),
         "threshold": float(threshold),
@@ -1016,9 +1089,11 @@ def main():
         "sensitivity": float(sens),
         "pixel_nm": float(px),
         "num_fovs": int(num_fovs),
+        "n_frames": int(nf),
+        "n_detections": int(len(detections)),
+        "tiff_max_rois": TIFF_MAX_ROIS,
     }
     try:
-        import json
         with open(os.path.join(out, "params.json"), "w") as fh:
             json.dump(meta, fh, indent=2)
     except Exception as e:
@@ -1028,22 +1103,25 @@ def main():
 
     # Quick summary figure
     if len(detections) > 0:
-        fig, axes = plt.subplots(1, num_fovs,
-                                  figsize=(5 * num_fovs * _SSCALE, 5 * _SSCALE))
-        if num_fovs == 1:
-            axes = [axes]
-        for ax, key in zip(axes, fov_keys):
-            rois = roi_dict[key]
-            if len(rois):
-                ax.imshow(rois[0], cmap="hot", interpolation="nearest")
-            ax.set_title(f"{key} first ROI")
-            ax.axis("off")
-        title = (f"{len(detections)} spots | ROI {roi_size}×{roi_size} "
-                 f"| {num_fovs} FOV | baseline: {baseline_mode}")
-        plt.suptitle(title)
-        plt.tight_layout()
-        plt.savefig(os.path.join(out, "preview.png"), dpi=150)
-        plt.show()
+        try:
+            fig, axes = plt.subplots(1, num_fovs,
+                                     figsize=(5 * num_fovs * _SSCALE, 5 * _SSCALE))
+            if num_fovs == 1:
+                axes = [axes]
+            for ax, key in zip(axes, fov_keys):
+                rois = roi_dict[key]
+                if len(rois):
+                    ax.imshow(rois[0], cmap="hot", interpolation="nearest")
+                ax.set_title(f"{key} first ROI")
+                ax.axis("off")
+            title = (f"{len(detections)} spots | ROI {roi_size}×{roi_size} "
+                     f"| {num_fovs} FOV | baseline: {baseline_mode}")
+            plt.suptitle(title)
+            plt.tight_layout()
+            plt.savefig(os.path.join(out, "preview.png"), dpi=150)
+            plt.show()
+        except Exception as e:
+            print(f"  [Warning] Could not create summary figure: {e}")
 
     print("\nDone!")
     return detections, roi_dict
