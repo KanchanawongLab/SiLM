@@ -1,0 +1,16 @@
+# Conda environment for the SiLM toolkit (Windows, NVIDIA GPU)
+#
+#   conda env create -f environment.yml
+#   conda activate silm
+#
+# Package versions are kept in requirements.txt (single source of truth);
+# this file only pins Python and hands the rest to pip.
+
+name: silm
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - -r requirements.txt

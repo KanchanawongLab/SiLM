@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Environments / secrets (never commit)
+.env
+.venv/
+venv/
+
+# CUDA / MSVC build by-products (the .dll files ARE kept)
+GPU_fit/*.exp
+GPU_fit/*.lib
+GPU_fit/*.obj
+GPU_fit/*.pdb
+GPU_fit/*.ilk
+
+# IDE / editor
+.spyproject/
+.spyder-py3/
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Raw data and analysis outputs (share sample data via Zenodo instead)
+*.dat
+*.npy
+*.npz

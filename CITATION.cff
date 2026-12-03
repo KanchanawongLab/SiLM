@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "SiLM Toolkit: Chip-Based 3D Interferometric Nanoscopy"
+type: software
+authors:
+  - family-names: Li
+    given-names: Hangfeng
+  - name: "Kanchanawong Lab"
+license: MIT
+repository-code: "https://github.com/KanchanawongLab/SiLM"
+date-released: "2026-12-03"
