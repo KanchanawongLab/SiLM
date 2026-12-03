@@ -16,7 +16,7 @@ This guide covers how to compile the four CUDA DLLs required by the SiLM toolkit
 |-----|--------|----------|------------------|
 | `silm_gauss_fit.dll` | `silm_gauss_fit.cu` | 2D Gaussian MLE fitting (x, y, N, bg, σx, σy) | `gaussfit_mle_sigmaxy`, `query_cuda_devices` |
 | `gaussfit_Nbg.dll` | `gaussfit_Nbg.cu` | Fixed-position N/bg Poisson MLE fitting | `fit_Nbg_cuda`, `get_device_count` |
-| `silm_lse_zrange.dll` | `silm_lse_zrange.cu` | SiLM z-axis LSE fitting with multi-start LM | `pysilmfitz`, `addone` |
+| `silm_lse_zrange.dll` | `silm_lse_zrange.cu` | SiLM z-axis LSE fitting with multi-start LM | `pysilmfitz`, `refit_z_perpoint`, `addone` |
 | `gmm_align.dll` | `gmm_align.cu` | GMM point-cloud multi-FOV registration | `gmm_align_cuda`, `addone`, `query_cuda_devices` |
 
 > Only `silm_lse_zrange.dll` and `gmm_align.dll` export the `addone` GPU-connectivity
@@ -38,7 +38,7 @@ Common GPUs and their Compute Capabilities:
 | RTX 2060/2070/2080 | 7.5 | `sm_75` |
 | RTX 3060/3070/3080/3090 | 8.6 | `sm_86` |
 | RTX 4060/4070/4080/4090 | 8.9 | `sm_89` |
-| RTX 5090 | 10.0 | `sm_100` |
+| RTX 5060–5090 (Blackwell) | 12.0 | `sm_120` (CUDA 12.8+) |
 | A100 | 8.0 | `sm_80` |
 | H100 | 9.0 | `sm_90` |
 

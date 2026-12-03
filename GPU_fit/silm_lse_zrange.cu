@@ -35,6 +35,7 @@
  *                   zrange, interval,
  *                   n_z_starts)
  *   void addone(arr, idx)
+ *   void refit_z_perpoint(..., n_z_starts, zmin_arr, zmax_arr)   [viewer]
  *
  * Output layout (UNCHANGED):
  *   fitresult[i*2 + 0..1]  = [z_nm, A_scale]
@@ -127,7 +128,10 @@ __global__ void kernel_silmfitz_lsezrange(
     int          sz,
     const int   *zrange,
     const float *interval,
-    int          n_z_starts)         /* runtime # of multi-start points */
+    int          n_z_starts,         /* runtime # of multi-start points */
+    int          n_total,            /* number of spots (bounds guard)  */
+    const float *zmin_pp,            /* optional per-point zmin (or NULL) */
+    const float *zmax_pp)            /* optional per-point zmax (or NULL) */
 {
     const int NV = 2;
     float dudt[NV];
@@ -139,6 +143,11 @@ __global__ void kernel_silmfitz_lsezrange(
 
     float theta[NV];
     float maxjump[NV] = {20.0f, 100.0f};
+
+    /* Bounds guard: the grid is rounded up to a multiple of the block
+     * size, so the last block has threads with no spot to fit.  Without
+     * this check they read and write past the end of the arrays.      */
+    if (tid >= n_total) return;
 
     const float *sdata = data + sz * (bx * BlockSize + tx);
     const int    sz1   = sz;
@@ -152,6 +161,10 @@ __global__ void kernel_silmfitz_lsezrange(
     /* ---- Compute actual z range from zrange/interval ---- */
     float zmin = zrange[0] * interval[0];
     float zmax = zrange[1] * interval[0];
+    if (zmin_pp && zmax_pp) {            /* per-point range (viewer refit) */
+        zmin = zmin_pp[tid];
+        zmax = zmax_pp[tid];
+    }
 
     /* ---- Decide actual number of start points ----
      *   n_z_starts <= 1 : single fit from midpoint   ("no spreading")
@@ -406,6 +419,8 @@ EXPORT void pysilmfitz(
     } \
 } while(0)
 
+    if (sz_mea == 0 || sz_angle == 0) return;
+
     CK(cudaMalloc(&d_data,      sz_mea * sz_angle * sizeof(float)));
     CK(cudaMalloc(&d_absrTE,    sz_angle * sizeof(float)));
     CK(cudaMalloc(&d_anglerTE,  sz_angle * sizeof(float)));
@@ -430,7 +445,7 @@ EXPORT void pysilmfitz(
         d_fitresult, d_fiterror,
         (int)iterations, (int)sz_angle,
         d_zrange, d_interval,
-        n_z_starts);
+        n_z_starts, (int)sz_mea, NULL, NULL);
 
     CK(cudaDeviceSynchronize());
     CK(cudaGetLastError());
@@ -443,6 +458,94 @@ EXPORT void pysilmfitz(
     cudaFree(d_fitresult); cudaFree(d_fiterror);
     cudaFree(d_zrange);    cudaFree(d_interval);
 
+#undef CK
+}
+
+/* ---------------------------------------------------------------------
+ *  refit_z_perpoint  —  used by silm_viewer.py ("Refit" buttons)
+ *
+ *  Same LSE + LM + multi-start fit as pysilmfitz, but every spot has its
+ *  own [zmin_arr[i], zmax_arr[i]] search range.
+ *
+ *  fitresult[i*2 + 0..1] = [z_nm, A_scale]
+ *  fiterror [i*3 + 0..2] = [LSE residual, CRLB_var_z, CRLB_var_A]
+ * --------------------------------------------------------------------- */
+EXPORT void refit_z_perpoint(
+    float  *data,
+    float  *absrTE,
+    float  *anglerTE,
+    float  *zfact,
+    size_t  sz_mea,
+    size_t  sz_angle,
+    size_t  iterations,
+    float  *fitresult,
+    float  *fiterror,
+    int     n_z_starts,
+    float  *zmin_arr,
+    float  *zmax_arr)
+{
+    cudaError_t err;
+    float *d_data = NULL, *d_absrTE = NULL, *d_anglerTE = NULL, *d_zfact = NULL;
+    float *d_fitresult = NULL, *d_fiterror = NULL;
+    float *d_zmin = NULL, *d_zmax = NULL;
+    int   *d_zrange = NULL;
+    float *d_interval = NULL;
+    int    h_zrange[2] = {0, 1};
+    float  h_interval  = 1.0f;
+
+    if (sz_mea == 0 || sz_angle == 0) return;
+
+#define CK(x) do { \
+    err = (x); \
+    if (err != cudaSuccess) { \
+        fprintf(stderr, "CUDA error %s:%d  %s\n", \
+                __FILE__, __LINE__, cudaGetErrorString(err)); \
+        goto cleanup; \
+    } \
+} while(0)
+
+    CK(cudaMalloc(&d_data,      sz_mea * sz_angle * sizeof(float)));
+    CK(cudaMalloc(&d_absrTE,    sz_angle * sizeof(float)));
+    CK(cudaMalloc(&d_anglerTE,  sz_angle * sizeof(float)));
+    CK(cudaMalloc(&d_zfact,     sz_angle * sizeof(float)));
+    CK(cudaMalloc(&d_fitresult, sz_mea * 2 * sizeof(float)));
+    CK(cudaMalloc(&d_fiterror,  sz_mea * 3 * sizeof(float)));
+    CK(cudaMalloc(&d_zmin,      sz_mea * sizeof(float)));
+    CK(cudaMalloc(&d_zmax,      sz_mea * sizeof(float)));
+    CK(cudaMalloc(&d_zrange,    2 * sizeof(int)));
+    CK(cudaMalloc(&d_interval,  1 * sizeof(float)));
+
+    CK(cudaMemcpy(d_data,     data,     sz_mea * sz_angle * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_absrTE,   absrTE,   sz_angle * sizeof(float),          cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_anglerTE, anglerTE, sz_angle * sizeof(float),          cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_zfact,    zfact,    sz_angle * sizeof(float),          cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_zmin,     zmin_arr, sz_mea * sizeof(float),            cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_zmax,     zmax_arr, sz_mea * sizeof(float),            cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_zrange,   h_zrange, 2 * sizeof(int),                   cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_interval, &h_interval, sizeof(float),                  cudaMemcpyHostToDevice));
+
+    {
+        int blockSize = 128;
+        int gridSize  = (int)((sz_mea + blockSize - 1) / blockSize);
+        kernel_silmfitz_lsezrange<<<gridSize, blockSize>>>(
+            d_data, d_absrTE, d_anglerTE, d_zfact,
+            d_fitresult, d_fiterror,
+            (int)iterations, (int)sz_angle,
+            d_zrange, d_interval,
+            n_z_starts, (int)sz_mea, d_zmin, d_zmax);
+    }
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+
+    CK(cudaMemcpy(fitresult, d_fitresult, sz_mea * 2 * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(fiterror,  d_fiterror,  sz_mea * 3 * sizeof(float), cudaMemcpyDeviceToHost));
+
+cleanup:
+    cudaFree(d_data);      cudaFree(d_absrTE);
+    cudaFree(d_anglerTE);  cudaFree(d_zfact);
+    cudaFree(d_fitresult); cudaFree(d_fiterror);
+    cudaFree(d_zmin);      cudaFree(d_zmax);
+    cudaFree(d_zrange);    cudaFree(d_interval);
 #undef CK
 }
 

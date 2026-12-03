@@ -139,17 +139,34 @@ if defined G90 (echo   [OK] sm_90  Hopper    H100) else (echo   [ - ] sm_90  Hop
 
 nvcc -c -gencode arch=compute_100,code=sm_100 "%TEMP%\_silm_test.cu" -o "%TEMP%\_t.obj" >nul 2>&1
 if not errorlevel 1 set "G100=-gencode arch=compute_100,code=sm_100"
-if defined G100 (echo   [OK] sm_100 Blackwell RTX 5090) else (echo   [ - ] sm_100 Blackwell - not supported)
+if defined G100 (echo   [OK] sm_100 Blackwell B200) else (echo   [ - ] sm_100 Blackwell - not supported)
 
 nvcc -c -gencode arch=compute_120,code=sm_120 "%TEMP%\_silm_test.cu" -o "%TEMP%\_t.obj" >nul 2>&1
 if not errorlevel 1 set "G120=-gencode arch=compute_120,code=sm_120"
-if defined G120 (echo   [OK] sm_120 Blackwell B200) else (echo   [ - ] sm_120 Blackwell - not supported)
+if defined G120 (echo   [OK] sm_120 Blackwell RTX 5060-5090) else (echo   [ - ] sm_120 Blackwell - not supported)
 
 del "%TEMP%\_silm_test.cu" "%TEMP%\_t.obj" 2>nul
 echo.
 
 REM Combine supported architectures
 set "GENC=%G50% %G52% %G60% %G61% %G70% %G75% %G80% %G86% %G89% %G90% %G100% %G120%"
+
+REM Also embed PTX for the newest supported architecture, so the DLLs can be
+REM JIT-compiled by the driver on GPUs newer than this CUDA Toolkit knows.
+set "PTX="
+if defined G50  set "PTX=-gencode arch=compute_50,code=compute_50"
+if defined G52  set "PTX=-gencode arch=compute_52,code=compute_52"
+if defined G60  set "PTX=-gencode arch=compute_60,code=compute_60"
+if defined G61  set "PTX=-gencode arch=compute_61,code=compute_61"
+if defined G70  set "PTX=-gencode arch=compute_70,code=compute_70"
+if defined G75  set "PTX=-gencode arch=compute_75,code=compute_75"
+if defined G80  set "PTX=-gencode arch=compute_80,code=compute_80"
+if defined G86  set "PTX=-gencode arch=compute_86,code=compute_86"
+if defined G89  set "PTX=-gencode arch=compute_89,code=compute_89"
+if defined G90  set "PTX=-gencode arch=compute_90,code=compute_90"
+if defined G100 set "PTX=-gencode arch=compute_100,code=compute_100"
+if defined G120 set "PTX=-gencode arch=compute_120,code=compute_120"
+set "GENC=%GENC% %PTX%"
 
 REM Trim leading spaces
 if "%GENC: =%"=="" (

@@ -29,7 +29,7 @@ def find_dll(name, search_dirs):
 
 
 def test_silm_lse_zrange(dll_path):
-    """Test silm_lse_zrange via the addone GPU kernel."""
+    """Test silm_lse_zrange: addone GPU kernel, then a real z fit with known answer."""
     print(f"\n[1/4] Testing silm_lse_zrange: {dll_path}")
     lib = ctypes.CDLL(dll_path)
 
@@ -45,7 +45,49 @@ def test_silm_lse_zrange(dll_path):
     status = "PASS" if passed else "FAIL"
     print(f"  addone test: [{arr[0]}, {arr[1]}, {arr[2]}]  "
           f"(expected [11, 20, 31])  [{status}]")
-    return passed
+    if not passed:
+        return False
+
+    # Real z fit on simulated SiLM data with known z.  1037 spots on purpose:
+    # not a multiple of the 128-thread block, which exercises the bounds guard.
+    import math
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    from silm_pipeline import compute_silm_optics
+    absr, angr, zf = compute_silm_optics([0.0, 20.0, 35.0], 639.0, 481.0)
+    rng = np.random.default_rng(1)
+    n = 1037
+    z_true = rng.uniform(20, 280, n)
+    A = rng.uniform(300, 1500, n)
+    E = 1 + absr[None] ** 2 + 2 * absr[None] * np.cos(zf[None] * z_true[:, None] + angr[None])
+    data = np.ascontiguousarray(rng.poisson(A[:, None] * E), np.float32)
+    z1, z2 = 0.0, 300.0
+    interval = float((z2 - z1) / (math.pi + 3.0))
+    zr = np.array([int(np.floor(z1 / interval)), int(np.ceil(z2 / interval))], np.int32)
+    iv = np.array([interval], np.float32)
+    res = np.zeros(n * 2, np.float32)
+    err = np.zeros(n * 3, np.float32)
+    FP = ctypes.POINTER(ctypes.c_float)
+    sz = ctypes.c_size_t
+    lib.pysilmfitz.restype = None
+    lib.pysilmfitz.argtypes = [FP, FP, FP, FP, sz, sz, sz, FP, FP, sz,
+                               ctypes.POINTER(ctypes.c_int), FP, ctypes.c_int]
+    lib.pysilmfitz(data.ctypes.data_as(FP), absr.ctypes.data_as(FP),
+                   angr.ctypes.data_as(FP), zf.ctypes.data_as(FP),
+                   n, 3, 100, res.ctypes.data_as(FP), err.ctypes.data_as(FP), 1,
+                   zr.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                   iv.ctypes.data_as(FP), 100)
+    z_fit = res.reshape(n, 2)[:, 0]
+    med = float(np.median(np.abs(z_fit - z_true)))
+    ok_z = np.isfinite(z_fit).all() and med < 3.0
+    print(f"  z fit, {n} spots: median |z_fit - z_true| = {med:.2f} nm "
+          f"(expected ~1 nm)  [{'PASS' if ok_z else 'FAIL'}]")
+
+    if hasattr(lib, "refit_z_perpoint"):
+        print("  refit_z_perpoint (viewer GPU refit): present")
+    else:
+        print("  refit_z_perpoint: MISSING — this DLL was built from older source.\n"
+              "    The pipeline still works; for GPU refit in silm_viewer.py run compile.bat.")
+    return bool(ok_z)
 
 
 def test_silm_gauss_fit(dll_path):
@@ -193,12 +235,10 @@ def test_gmm_align(dll_path):
         print("  [SKIP] No CUDA devices available")
         return False
 
-    # addone sanity check
-    arr = (ctypes.c_uint * 1)(41)
-    lib.addone.restype = None
-    lib.addone.argtypes = [ctypes.POINTER(ctypes.c_uint), ctypes.c_int]
-    lib.addone(arr, 0)
-    print(f"  addone test: 41 + 1 = {arr[0]}")
+    # addone sanity check (in gmm_align.cu: int addone(int x) { return x + 1; })
+    lib.addone.restype = ctypes.c_int
+    lib.addone.argtypes = [ctypes.c_int]
+    print(f"  addone test: 41 + 1 = {lib.addone(41)}")
 
     # One group: reference cloud, moving cloud = reference shifted by a known amount
     rng = np.random.default_rng(7)
