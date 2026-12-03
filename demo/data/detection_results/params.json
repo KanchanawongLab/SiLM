@@ -1,0 +1,17 @@
+{
+  "baseline_mode": "fixed",
+  "fixed_baseline": 100.0,
+  "region": null,
+  "box_size": 7,
+  "min_distance": 3,
+  "threshold": 400.0,
+  "roi_size": 9,
+  "em_gain": 100.0,
+  "qe": 0.9,
+  "sensitivity": 4.0,
+  "pixel_nm": 100.0,
+  "num_fovs": 3,
+  "n_frames": 200,
+  "n_detections": 3999,
+  "tiff_max_rois": 100000
+}

@@ -1,0 +1,31 @@
+================================================================
+ SiLM demo — result
+================================================================
+OS        : Windows-10-10.0.26100-SP0
+CPU       : Intel64 Family 6 Model 183 Stepping 1, GenuineIntel
+Python    : 3.10.22
+numpy     : 1.26.4
+scipy     : 1.13.0
+matplotlib: 3.6.3
+cv2       : 4.8.1
+tifffile  : 2025.5.10
+PyQt5     : 5.15.10
+numba     : 0.59.1
+GPU       : NVIDIA GeForce RTX 4090, 536.23, 23028 MiB
+
+Emitter-frames simulated        : 3999
+Localizations returned          : 3999
+Matched to ground truth (<1 px) : 3999  (100.0 %)
+xy error, median                : 3.8 nm
+z error, median |z - z_true|    : 1.44 nm
+z bias, median (z - z_true)     : +0.08 nm
+z CRLB, median                  : 1.50 nm
+
+Run time:
+  data generation   :    2.0 s
+  spot detection    :    1.5 s
+  SiLM pipeline     :    2.8 s
+  total             :    8.5 s
+
+Results: E:\SiLM_code_20261203\SiLM-main\demo\data\detection_results\silm_results
+DEMO PASSED  (criteria: >90 % found, median z error < 3 nm, median xy error < 15 nm)
