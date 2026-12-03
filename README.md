@@ -5,7 +5,7 @@ This pipeline provides:
 1. GUI-driven interface for visualizing surface-generated structured illumination field above Si/SiO2 substrate (silm_field_simulator.py)
 see: SiLM_Field_Simulator_Manual.pdf
 2. GUI-driven interface for end-to-end processing from multi-FOV image alignment to 3D super-resolution localization. 
-see: SiLM_Field_Simulator_Manual.pdf
+see: SiLM_Operation_Manual.pdf
 
 For sample data: https://zenodo.org/records/22985803
 
@@ -28,10 +28,9 @@ Download and unzip the package anywhere, then:
 
 ```cmd
 :: 1 — create the Python environment
-conda create -n silm python=3.10
-conda activate silm
 cd path\to\SiLM
-pip install -r requirements.txt
+conda env create -f environment.yml
+conda activate silm
 
 :: 2 — build the CUDA DLLs (skip if the included ones already work)
 cd GPU_fit
@@ -136,14 +135,26 @@ PyQt5-based interactive viewer for SiLM structured illumination field.
 ### Prerequisites
 
 - **Windows** (the toolkit is Windows-only — all GPU fitting goes through `.dll` files)
-- Python 3.8+
-- NVIDIA GPU with CUDA Toolkit 11.0+ (Compute Capability 5.0+)
-- Visual Studio 2019/2022 Build Tools with "Desktop development with C++" (only needed to rebuild the DLLs)
+- Python 3.9+ (3.10 recommended; numpy 1.26 and scipy 1.13 need ≥ 3.9)
+- NVIDIA GPU (Compute Capability 5.0+) with an up-to-date NVIDIA driver.
+  The included DLLs link the CUDA runtime statically, so the CUDA Toolkit is
+  **not** needed just to run them.
+- To rebuild the DLLs only: CUDA Toolkit 11.0+ and Visual Studio 2019/2022
+  Build Tools with "Desktop development with C++".
+  RTX 50-series (Blackwell, sm_120) GPUs need a rebuild with CUDA 12.8 or newer —
+  the included DLLs cover sm_50 to sm_90.
 
 ### Python Dependencies
 
 Unzip the package to a path without spaces or non-ASCII characters, open a
 Command Prompt in that folder, and create the environment:
+
+```cmd
+conda env create -f environment.yml
+conda activate silm
+```
+
+or, equivalently:
 
 ```cmd
 conda create -n silm python=3.10
@@ -237,6 +248,11 @@ python silm_pipeline.py ^
 | `--roi_sum` | Use ROI sum mode (`N = Σ(patch − min)`) instead of the N/bg DLL |
 | `--n_z_starts` | Number of z multi-start points; `0` or `1` = single fit at the midpoint, `>=2` = spread starts and keep the global best (default 100) |
 
+> **Which photon mode?** The default (Gaussian N/bg fit per FOV) is the accurate one.
+> ROI-sum mode (`--roi_sum`) subtracts the patch minimum as background, which
+> leaves a residual background in every channel; on simulated data it gave
+> several-fold larger z errors. Use it only for quick checks.
+
 ### Step 4: Visualization & Analysis
 
 ```cmd
@@ -244,6 +260,26 @@ python silm_viewer.py
 ```
 
 Load `.npy` result files and interactively explore the data with drift correction, z-refitting, and cross-section tools.
+
+**z-refit backend.** On start-up the viewer uses `GPU_fit/silm_lse_zrange.dll` for
+refitting if that DLL provides `refit_z_perpoint`; otherwise it falls back to a
+CPU (numba) implementation of the same algorithm (`silm_zfit_cpu.py`), which gives
+identical results, only slower. The DLL shipped in this release was built before
+`refit_z_perpoint` was added — run `GPU_fit\compile.bat` once to get GPU refitting.
+The refit uses the angles typed in the viewer's optics panel and the per-dataset
+z zones, so set them to match your experiment.
+
+## Testing
+
+```cmd
+:: GPU: every DLL is checked against simulated data with a known answer
+cd GPU_fit
+python test_cuda_dlls.py
+
+:: CPU only (no GPU needed): z-fit and multi-FOV alignment maths
+cd ..
+python tests\test_cpu.py
+```
 
 ## Data Format
 

@@ -1,57 +1,11 @@
-# =====================
-# Core scientific stack (LOCKED)
-# =====================
+# SiLM toolkit — Python dependencies (tested with Python 3.10 on Windows)
+# These are the only third-party packages the code imports.
+# tkinter ships with the standard Python / conda installers.
+
 numpy==1.26.4
 scipy==1.13.0
 matplotlib==3.6.3
-pandas==2.2.2
-scikit-image==0.24.0
-scikit-learn==1.5.1
-
-# =====================
-# Image IO / microscopy
-# =====================
 opencv-python==4.8.1.78
 tifffile>=2023.7
-h5py>=3.10
-
-# =====================
-# GUI
-# =====================
 PyQt5==5.15.10
-
-# =====================
-# Utilities
-# =====================
-tqdm
-pyyaml
-joblib
-networkx
-imageio
-
-# =====================
-# Fitting / modeling
-# =====================
-lmfit==1.2.2
 numba==0.59.1
-
-# =====================
-# Image registration
-# =====================
-imreg_dft==2.0.0
-
-# =====================
-# Geometry / ROI
-# =====================
-shapely==2.0.5
-descartes==1.1.0
-
-# =====================
-# Microscopy tools
-# =====================
-microfilm
-
-# =====================
-# Spyder kernel (for Spyder 6)
-# =====================
-spyder-kernels==3.0.*

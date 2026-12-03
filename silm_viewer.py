@@ -127,6 +127,11 @@ class RefitZDLL:
         _add_cuda_to_path()
         self.lib = ctypes.CDLL(dll_path)
         L = self.lib
+        if not hasattr(L, 'refit_z_perpoint'):
+            raise RuntimeError(
+                f"{os.path.basename(dll_path)} does not export refit_z_perpoint.\n"
+                "Rebuild GPU_fit/silm_lse_zrange.dll with compile.bat "
+                "(the current source includes it), or keep using the CPU refit.")
         L.refit_z_perpoint.restype = None
         L.refit_z_perpoint.argtypes = [
             ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
@@ -146,6 +151,11 @@ class RefitZDLL:
     def fit(self, data, absrTE, anglerTE, zfact,
             zmin_arr, zmax_arr, n_starts=50, iterations=200):
         sz_mea, sz_angle = data.shape
+        # The angle boxes always hold 4 values; use only as many as the data
+        # has channels (3-FOV data -> first 3 angles).
+        if len(absrTE) < sz_angle:
+            raise ValueError(f"{sz_angle} photon channels but only {len(absrTE)} angles")
+        absrTE, anglerTE, zfact = absrTE[:sz_angle], anglerTE[:sz_angle], zfact[:sz_angle]
         f32 = lambda a: np.ascontiguousarray(a, dtype=np.float32)
         ptr = lambda a: a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         d = f32(data); ar = f32(absrTE); an = f32(anglerTE); zf_ = f32(zfact)
@@ -159,6 +169,26 @@ class RefitZDLL:
             ptr(res), ptr(err), ctypes.c_int(int(n_starts)),
             ptr(zn), ptr(zx))
         return res.reshape(sz_mea, 2), err.reshape(sz_mea, 3)
+
+
+def _default_refit_backend():
+    """GPU refit if GPU_fit/silm_lse_zrange.dll provides it, else CPU (numba)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if sys.platform == 'win32':
+        for d in (os.path.join(here, 'GPU_fit'), os.path.join(os.getcwd(), 'GPU_fit')):
+            path = os.path.join(d, 'silm_lse_zrange.dll')
+            if os.path.isfile(path):
+                try:
+                    return RefitZDLL(path), f"GPU: {os.path.basename(path)} (auto)"
+                except Exception as e:
+                    print(f"[Refit] GPU DLL not usable ({e}); using CPU refit.")
+                    break
+    try:
+        from silm_zfit_cpu import RefitZCPU
+        return RefitZCPU(), "CPU (numba) — load a DLL for GPU speed"
+    except Exception as e:
+        print(f"[Refit] CPU refit unavailable: {e}")
+        return None, "(no DLL)"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -481,7 +511,7 @@ class CrossSectionDialog(QDialog):
 
         sm = cm.ScalarMappable(
             norm=mcolors.Normalize(vmin=z_min, vmax=z_max),
-            cmap=cm.get_cmap('hsv')); sm.set_array([])
+            cmap=matplotlib.colormaps['hsv']); sm.set_array([])
         self.fig.colorbar(sm, ax=[self.ax1, self.ax2],
                           label='z (nm)', fraction=.03, pad=.02)
         self.fig.tight_layout(); self.canvas.draw()
@@ -534,7 +564,7 @@ class CrossSectionDialog(QDialog):
             ax.cla()
             z_alive = self._z[alive]
             norm = mcolors.Normalize(vmin=self._z_min, vmax=self._z_max)
-            colors = cm.get_cmap('hsv')(
+            colors = matplotlib.colormaps['hsv'](
                 norm(np.clip(z_alive, self._z_min, self._z_max)))
             ax.scatter(data_x, z_alive, c=colors, s=self._scatter_s,
                        alpha=0.7, linewidths=0, rasterized=True)
@@ -991,7 +1021,7 @@ class PointInspectorDialog(QDialog):
         if not has_N:
             self.btn_refit.setToolTip("No N_data available for refit")
         elif self._dll is None:
-            self.btn_refit.setToolTip("Load refit_z.dll first in main window")
+            self.btn_refit.setToolTip("Load silm_lse_zrange.dll first in main window")
         self.btn_refit.clicked.connect(self._run_refit)
         hl_refit.addWidget(self.btn_refit)
 
@@ -1946,7 +1976,7 @@ class MainWindow(QMainWindow):
         sc = _screen_scale(); self.resize(int(1800 * sc), int(950 * sc))
 
         self.datasets = [Dataset() for _ in range(self.NUM_DS)]
-        self.dll = None
+        self.dll, self._dll_label = _default_refit_backend()
         self.worker = None
         self.rcc_worker = None
 
@@ -2219,10 +2249,10 @@ class MainWindow(QMainWindow):
         fl_mat.addRow("n_SiO₂:", self.edit_nox); fl_mat.addRow("n_Si:", self.edit_nsi)
         fl_mat.addRow("d_SiO₂:", self.edit_dox)
         vl_op.addLayout(fl_mat)
-        self.btn_dll = QPushButton("Load refit_z.dll …")
+        self.btn_dll = QPushButton("Load refit DLL (silm_lse_zrange.dll) …")
         self.btn_dll.clicked.connect(self._load_dll)
         vl_op.addWidget(self.btn_dll)
-        self.lbl_dll = QLabel("(no DLL)"); self.lbl_dll.setWordWrap(True)
+        self.lbl_dll = QLabel(self._dll_label); self.lbl_dll.setWordWrap(True)
         self.lbl_dll.setStyleSheet("font-size:10px;")
         vl_op.addWidget(self.lbl_dll)
         vl.addWidget(g_op)
@@ -2524,7 +2554,7 @@ class MainWindow(QMainWindow):
     # ══════════════════════════════════════════════════════════
     def _load_dll(self):
         path, _ = QFileDialog.getOpenFileName(
-            self,"Load refit_z.dll","","DLL (*.dll);;SO (*.so);;All (*)")
+            self,"Load refit DLL","","DLL (*.dll);;SO (*.so);;All (*)")
         if not path: return
         try:
             self.dll = RefitZDLL(path)
@@ -3055,7 +3085,7 @@ class MainWindow(QMainWindow):
 
     def _run_refit_all(self):
         if self.dll is None:
-            QMessageBox.warning(self,"No DLL","Load refit_z.dll first."); return
+            QMessageBox.warning(self,"No refit backend","Load silm_lse_zrange.dll (or refit_z.dll) first."); return
         if not any(ds.z_poly is not None for ds in self.datasets):
             QMessageBox.warning(self,"No data","Load data first."); return
         n_starts=max(1,int(_fv(self.edit_nst,50)))
@@ -3078,7 +3108,7 @@ class MainWindow(QMainWindow):
         idx=self._refit_queue.pop(0); ds=self.datasets[idx]
         n_starts,iterations=self._refit_shared
         try:
-            angles=self._get_angles(idx)
+            angles=self._get_angles(idx)[:ds.num_fovs]
             absrTE,anglerTE,zfact=compute_silm_params(
                 angles,wavelength=_fv(self.edit_wl,639),n_med=_fv(self.edit_nmed,1.331),
                 n_ox=_fv(self.edit_nox,1.456),n_si=_fv(self.edit_nsi,3.856),

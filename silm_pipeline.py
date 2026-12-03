@@ -311,7 +311,20 @@ class SiLMZFitterDLL:
             fitresult_z_L : (n, 2) — [z_nm, I_photons]
             fiterror_z_L  : (n, 3) — [residual, CRLB_var_z(nm²), CRLB_var_I]
         """
-        sz_mea, sz_angle = Fsimarr.shape
+        n_real, sz_angle = Fsimarr.shape
+        if n_real == 0:
+            return np.zeros((0, 2), np.float32), np.zeros((0, 3), np.float32)
+
+        # Pad to a multiple of the CUDA block size (128).  DLLs built from
+        # older source had no bounds check in the kernel, so the last block
+        # read/wrote past the end of the arrays.  Padding with copies of the
+        # first spot keeps every thread in bounds; extra rows are dropped.
+        BLOCK = 128
+        pad = (-n_real) % BLOCK
+        if pad:
+            Fsimarr = np.concatenate(
+                [Fsimarr, np.repeat(Fsimarr[:1], pad, axis=0)], axis=0)
+        sz_mea = n_real + pad
 
         interval = float((zmax - zmin) / (math.pi + 3.0))
         zrange   = np.array([
@@ -347,7 +360,8 @@ class SiLMZFitterDLL:
             c_int(self.n_z_starts),         # NEW
         )
 
-        return fitresult_z.reshape(sz_mea, 2), fiterror_z.reshape(sz_mea, 3)
+        return (fitresult_z.reshape(sz_mea, 2)[:n_real],
+                fiterror_z.reshape(sz_mea, 3)[:n_real])
 
 
 # ╔══════════════════════════════════════════════════════════════╗
@@ -662,6 +676,10 @@ def main():
     detections = np.load(os.path.join(data_dir, "detections.npy"))
     n_spots = len(detections)
     print(f"  detections: {detections.shape}  ({n_spots} spots)")
+    if n_spots == 0:
+        print("  [Error] detections.npy contains no spots — lower the detection "
+              "threshold in silm_spot_detection.py and run it again.")
+        sys.exit(1)
 
     # Auto-detect FOV count — .npy only
     rois = {}
@@ -940,7 +958,7 @@ def main():
         _sc = 1.0
     fig = plt.figure(figsize=(18 * _sc, 14 * _sc))
     fig.suptitle(
-        f"SiLM (Poisson MLE, {num_fovs} FOV, {mode_tag})  |  {n_spots} spots  "
+        f"SiLM (LSE z-fit, {num_fovs} FOV, {mode_tag})  |  {n_spots} spots  "
         f"|  λ={wavelength:.0f}nm  SiO₂={thickness:.0f}nm  "
         f"θ={angle_str_plot}  "
         f"β=[{beta_str_plot}]",
